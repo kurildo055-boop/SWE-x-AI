@@ -40,7 +40,7 @@
 - Organizer chooses how many winners (**top N**)
 - **Two judging modes** — pick whichever fits your event:
 
-  **📋 With problem statement** — paste the problem statement teams built on, or upload its **PDF** (client-side text extraction, paste fallback). If PDF extraction comes out **garbled/mojibake** (broken font encoding), the app detects it and **stops with a clear message asking for pasted readable text** instead of marking against garbage. Optionally add your own **marking criteria** (one per line, e.g. `User authentication: 20`), set the **total marks**, and choose the **requirement-coverage weight** (default 60% requirement coverage + 40% project quality — the formula is shown in the results). Then:
+  **📋 With problem statement** — paste the problem statement teams built on, or upload its **PDF** — it is read by a real PDF engine (**PDF.js**, vendored in `public/vendor/`, lazy-loaded, works offline) that handles subset/embedded fonts, ToUnicode CMaps and CID fonts, so Word/Google Docs/LaTeX PDFs (Bangla included) extract as clean readable text with line breaks, shown in the statement box for you to verify before judging. Password-protected PDFs prompt for the password; corrupted/oversized files (30 MB / 200-page limits) get a clear error. **Scanned/image-only PDFs** (no text layer) offer one-click **OCR** (Tesseract.js, Bangla+English, lazy-loaded from CDN — internet required, first 10 pages) or pasted text. As a last resort, if extracted text still looks **garbled/mojibake**, the app detects it and **stops instead of marking against garbage**. Optionally add your own **marking criteria** (one per line, e.g. `User authentication: 20`), set the **total marks**, and choose the **requirement-coverage weight** (default 60% requirement coverage + 40% project quality — the formula is shown in the results). Then:
   - Requirements are extracted from the statement (AI when a key is configured, clearly-labeled heuristic otherwise; organizer criteria are used as-is when provided)
   - Every project is checked **requirement-by-requirement** against repo evidence (file structure, README, key files): **✓ Covered** (full marks), **◐ Partial** (half), **✗ Missing** (0), each with an evidence note
   - Per-team detail: marks breakdown, requirement checklist table, **why marks were deducted**, **mistakes/gaps**, strengths, and improvement suggestions (Bangla/English)
@@ -83,7 +83,7 @@ All 8 paths, each with *what it is · where it is used · future outlook · skil
 | 8 | Robotics / AI Engineer | Python, C++, ROS 2, Computer Vision |
 
 **Problem Statement Builder** (inside the Academy tab):
-- Upload a hackathon problem-statement **PDF** (client-side text extraction) or paste the text
+- Upload a hackathon problem-statement **PDF** (read by vendored PDF.js — embedded/subset fonts and Bangla text included; OCR offered for scanned PDFs) or paste the text
 - Extracts a **requirement checklist** and **marking-criteria coverage** list
 - Generates a build plan (AI plan with a key, heuristic otherwise), **starter code ZIP** (`index.html`, `styles.css`, `app.js`, `REQUIREMENTS.md`, `TEST-PLAN.md`), and a run/test plan
 - ⚠️ Honest limitation: generated code **does not run inside the app** — download the ZIP and run it on your own machine (localhost) using the included guide
@@ -101,13 +101,14 @@ All 8 paths, each with *what it is · where it is used · future outlook · skil
 | Server | Node.js ≥ 18 built-in `http` (zero dependencies) |
 | Frontend | Vanilla HTML / CSS / JavaScript (no framework, no build) |
 | ZIP | Hand-written store-only ZIP writer + central-directory ZIP reader (`public/zip.js`) |
+| PDF | **PDF.js 3.11.174** vendored in `public/vendor/` (Apache-2.0, ~1.4 MB, lazy-loaded, offline) + optional Tesseract.js OCR via CDN for scanned PDFs |
 | Data | GitHub REST API (proxied through the server), `localStorage` for learning progress |
 | AI (optional) | Any OpenAI-compatible Chat Completions API, proxied server-side |
 
 ## 🏗️ Architecture
 
 ```
-Browser (public/index.html + styles.css + app.js + academy-data.js + zip.js)
+Browser (public/index.html + styles.css + app.js + academy-data.js + zip.js + vendor/pdf.min.js)
    │  fetch /api/config          → is AI configured?
    │  fetch /api/github?path=…   → GitHub API proxy (optional GITHUB_TOKEN)
    │  POST  /api/ai              → AI proxy (AI_API_KEY never reaches the browser)
@@ -171,13 +172,13 @@ cp .env.example .env
 
 ### Hackathon Judge
 1. Choose the mode: **📋 Judge with problem statement** or **⚖️ Without problem statement (general)**.
-2. *With statement:* upload the problem-statement **PDF** or paste it; optionally add marking criteria, total marks, and the requirement-coverage weight.
+2. *With statement:* upload the problem-statement **PDF** (it is read page by page with progress, and the extracted text appears in the box so you can verify it) or paste it; optionally add marking criteria, total marks, and the requirement-coverage weight.
 3. Add each team with its repository URL (**Add team** as needed), or **bulk-paste** the whole list (one per line: `Team name | GitHub URL`) for 110+ team events.
 4. Set **Winners (top N)** and click **Run 10 tests & rank**. Watch the **live progress bar** — teams are judged in batches, and the button stays locked until the run finishes (no duplicate results).
 5. Winners are highlighted with medals. In statement mode, expand any team for its requirement-by-requirement marking, deductions, mistakes/gaps, and suggestions — and read **"who is ahead and why"** under the ranking. In general mode, expand any team for its 10-test breakdown.
 6. If some teams fail, they are listed separately with the reason — fix the cause and click **Retry failed teams**; only those are re-judged and merged into the ranking.
    - ⚠️ **Large events (110+ teams): set `GITHUB_TOKEN` in `.env`** (and restart the server). Unauthenticated GitHub API access allows only ~60 requests/hour — a few teams — while a token raises it to ~5,000/hour. Without a token you will hit rate limits; the app will say so clearly and let you retry the failed teams after adding one.
-   - Tip: set `AI_API_KEY` for AI requirement extraction/judging instead of heuristics. If a problem-statement PDF extracts as garbled text, the app will stop and ask you to paste the readable statement instead.
+   - Tip: set `AI_API_KEY` for AI requirement extraction/judging instead of heuristics. PDFs are read with PDF.js (vendored, offline). Scanned/image-only PDFs offer OCR (needs internet) or paste; if text still comes out garbled, the app stops rather than marking against garbage.
 
 ### Repo Analysis
 1. Choose **Single repo**, **Fullstack (frontend + backend)**, or **ZIP**.

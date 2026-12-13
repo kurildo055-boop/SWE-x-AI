@@ -939,32 +939,11 @@ function hkSyncMode() {
 document.querySelectorAll('input[name=hkMode]').forEach(r => r.addEventListener('change', hkSyncMode));
 $('hkReqWeight').addEventListener('input', hkSyncMode);
 hkSyncMode();
-$('hkPdf').addEventListener('change', async (e) => {
+$('hkPdf').addEventListener('change', (e) => {
   const file = e.target.files[0];
   if (!file) return;
-  const status = $('hkPdfStatus');
-  busy(status, LANG === 'bn' ? 'PDF theke text ber kora hocche…' : 'Extracting text from PDF…');
-  try {
-    const text = await extractPdfText(file);
-    if (text.length > 80 && hkIsGarbled(text)) {
-      // Broken font encoding: judging on this garbage would produce garbage
-      // marks. Stop and ask for readable pasted text instead.
-      e.target.value = '';
-      status.textContent = LANG === 'bn'
-        ? '⚠️ Ei PDF theke ber kora text noshto/garbled (font encoding problem) — ei text diye judge korle vul result ashbe, tai theme gelam. Problem statement ta readable text hisebe paste kore dao.'
-        : '⚠️ The text extracted from this PDF is garbled (broken font encoding) — judging on it would produce wrong marks, so I stopped. Please paste the problem statement as readable text.';
-    } else if (text.length > 80) {
-      $('hkStatement').value = text;
-      status.textContent = (LANG === 'bn' ? 'PDF theke problem statement pawa geche (' : 'Problem statement extracted from PDF (') +
-        text.length + ' chars). ' + (LANG === 'bn' ? 'Check kore judge chap dao.' : 'Review it, then run judging.');
-    } else {
-      status.textContent = LANG === 'bn'
-        ? 'Ei PDF theke text ber kora gelo na (scanned/complex hote pare). Problem statement ta paste kore dao.'
-        : 'Could not extract text from this PDF (it may be scanned/complex). Please paste the problem statement.';
-    }
-  } catch (err) {
-    status.textContent = '⚠️ ' + err.message + (LANG === 'bn' ? ' — text paste kore dao.' : ' — please paste the text.');
-  }
+  handlePdfUpload(file, e.target, { textarea: 'hkStatement', status: $('hkPdfStatus'),
+    actionBn: 'judge', actionEn: 'run judging' });
 });
 
 function hkStatusBadge(status, bn) {
@@ -1544,56 +1523,255 @@ function renderAcademyDetail() {
 }
 
 // ---------- Problem Statement Builder ----------
-// Best-effort client-side PDF text extraction (FlateDecode streams + Tj/TJ
-// operators). Scanned/complex PDFs may fail — paste fallback is provided.
-async function extractPdfText(file) {
-  const buf = new Uint8Array(await file.arrayBuffer());
-  const raw = new TextDecoder('latin1').decode(buf);
-  const texts = [];
-  const streamRe = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
-  let m;
-  while ((m = streamRe.exec(raw)) !== null) {
-    let content = m[1];
-    // Try to inflate (most PDFs use FlateDecode)
-    try {
-      const bytes = Uint8Array.from(content, c => c.charCodeAt(0) & 0xff);
-      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
-      content = await new Response(stream).text();
-    } catch (_) { /* keep raw */ }
-    const tj = content.match(/\((?:\\.|[^\\()])*\)\s*Tj/g) || [];
-    tj.forEach(s => texts.push(s.slice(1, s.lastIndexOf(')')).replace(/\\([()\\])/g, '$1')));
-    const tjArr = content.match(/\[((?:\([^)]*\)|[^\]])*)\]\s*TJ/g) || [];
-    tjArr.forEach(arr => {
-      const parts = arr.match(/\((?:\\.|[^\\()])*\)/g) || [];
-      texts.push(parts.map(s => s.slice(1, -1).replace(/\\([()\\])/g, '$1')).join(''));
-    });
-  }
-  return texts.join(' ').replace(/\s+/g, ' ').trim();
+// ---------- PDF reading (real engine: PDF.js, vendored) ----------
+// The old hand-written FlateDecode + Tj/TJ extractor could not read PDFs
+// with subset/embedded fonts, ToUnicode CMaps or CID fonts (exactly what
+// Word / Google Docs / LaTeX produce, Bangla statements included) and
+// returned mojibake. PDF.js 3.11.174 (Mozilla, Apache-2.0) is vendored in
+// public/vendor/ and lazy-loaded only when a PDF is uploaded, so the app
+// still runs with `node server.js`, no build step, and PDF reading works
+// offline. Scanned/image-only PDFs fall back to lazy-loaded OCR
+// (Tesseract.js via CDN, internet required) or pasted text.
+const PDF_MAX_BYTES = 30 * 1024 * 1024; // 30 MB
+const PDF_MAX_PAGES = 200;
+const OCR_MAX_PAGES = 10;
+let _pdfJsPromise = null;
+function loadPdfJs() {
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  if (_pdfJsPromise) return _pdfJsPromise;
+  _pdfJsPromise = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'vendor/pdf.min.js';
+    s.onload = () => {
+      if (!window.pdfjsLib) { _pdfJsPromise = null; return reject(new Error('PDF engine loaded but unavailable.')); }
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
+      resolve(window.pdfjsLib);
+    };
+    s.onerror = () => { _pdfJsPromise = null; reject(new Error('Could not load the PDF engine (vendor/pdf.min.js).')); };
+    document.head.appendChild(s);
+  });
+  return _pdfJsPromise;
 }
-$('pbPdf').addEventListener('change', async (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-  const status = $('pbStatus');
-  busy(status, LANG === 'bn' ? 'PDF theke text ber kora hocche…' : 'Extracting text from PDF…');
+function pdfError(code, message) { const e = new Error(message); e.code = code; return e; }
+// Join one page's text items into lines, preserving line breaks (hasEOL)
+// and word spacing (x-position gaps), so requirements stay readable.
+function pdfPageText(items) {
+  const lines = [];
+  let line = '', lastEndX = null, lastY = null;
+  for (const it of items) {
+    if (!it || typeof it.str !== 'string') continue; // marked-content items
+    const x = it.transform ? it.transform[4] : null;
+    const y = it.transform ? it.transform[5] : null;
+    if (lastY !== null && y !== null && Math.abs(y - lastY) > 2 && line.trim()) {
+      lines.push(line.replace(/\s+$/g, '')); line = ''; lastEndX = null;
+    }
+    if (line && !/\s$/.test(line) && it.str && !/^\s/.test(it.str) &&
+        !/^[,.;:!?%)\]]/.test(it.str)) {
+      // Add a space only when there is a visible gap (or positions unknown
+      // and the join would fuse two words).
+      if (lastEndX === null || x === null || x - lastEndX > 1) line += ' ';
+    }
+    line += it.str;
+    if (x !== null) lastEndX = x + (it.width || 0);
+    if (y !== null) lastY = y;
+    if (it.hasEOL) { lines.push(line.replace(/\s+$/g, '')); line = ''; lastEndX = null; lastY = null; }
+  }
+  if (line.trim()) lines.push(line.replace(/\s+$/g, ''));
+  return lines.join('\n');
+}
+async function openPdf(file) {
+  if (file.size > PDF_MAX_BYTES) {
+    throw pdfError('too-large', 'PDF is ' + (file.size / 1048576).toFixed(1) +
+      ' MB — the limit is ' + (PDF_MAX_BYTES / 1048576) + ' MB. Split/compress it or paste the text.');
+  }
+  const pdfjsLib = await loadPdfJs();
+  const data = new Uint8Array(await file.arrayBuffer());
+  const task = pdfjsLib.getDocument({ data, verbosity: 0 });
+  let passwordCancelled = false;
+  let passwordAttempts = 0;
+  task.onPassword = (updatePassword, reason) => {
+    // NOTE: updatePassword('') re-triggers onPassword forever, so on
+    // cancel / too many wrong tries we destroy the loading task instead.
+    if (++passwordAttempts > 3) { task.destroy(); return; }
+    const bn = LANG === 'bn';
+    const pw = window.prompt(bn
+      ? 'Ei PDF ta password-protected. Password dao (na dile cancel koro):'
+      : 'This PDF is password-protected. Enter the password (or cancel):');
+    if (pw) updatePassword(pw);
+    else { passwordCancelled = true; task.destroy(); }
+  };
   try {
-    const text = await extractPdfText(file);
-    if (text.length > 80 && hkIsGarbled(text)) {
-      e.target.value = '';
-      status.textContent = LANG === 'bn'
-        ? '⚠️ Ei PDF theke ber kora text noshto/garbled (font encoding problem) — ei text diye build korle vul hobe, tai theme gelam. Problem statement ta readable text hisebe paste kore dao.'
-        : '⚠️ The text extracted from this PDF is garbled (broken font encoding) — building from it would be wrong, so I stopped. Please paste the problem statement as readable text.';
-    } else if (text.length > 80) {
-      $('pbText').value = text;
-      status.textContent = (LANG === 'bn' ? 'PDF theke text pawa geche (' : 'Extracted text from PDF (') + text.length + ' chars). ' +
-        (LANG === 'bn' ? 'Check kore build chap dao.' : 'Review it, then build.');
+    return await task.promise;
+  } catch (e) {
+    if (passwordCancelled || passwordAttempts > 3 || (e && e.name === 'PasswordException')) {
+      throw pdfError('password', passwordCancelled
+        ? 'Password-protected PDF — no password was given, so it could not be opened.'
+        : 'Wrong PDF password — the PDF could not be opened.');
+    }
+    if (e && (e.name === 'InvalidPDFException' || e.name === 'MissingPDFException')) {
+      throw pdfError('corrupt', 'This file is not a readable PDF (corrupted or not a PDF at all).');
+    }
+    throw pdfError('open', 'Could not open this PDF: ' + (e && e.message ? e.message : e));
+  }
+}
+// Returns {text, pageCount, pagesRead, truncated, emptyPages}.
+async function extractPdfText(file, onProgress) {
+  const doc = await openPdf(file);
+  try {
+    const pageCount = doc.numPages;
+    const pagesRead = Math.min(pageCount, PDF_MAX_PAGES);
+    const pageTexts = [];
+    let emptyPages = 0;
+    for (let i = 1; i <= pagesRead; i++) {
+      if (onProgress) onProgress(i, pagesRead, pageCount);
+      const page = await doc.getPage(i);
+      const tc = await page.getTextContent();
+      const t = pdfPageText(tc.items).trim();
+      if (!t) emptyPages++;
+      pageTexts.push(t);
+      page.cleanup();
+    }
+    const text = pageTexts.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+    return { text, pageCount, pagesRead, truncated: pageCount > pagesRead, emptyPages };
+  } finally {
+    doc.destroy();
+  }
+}
+// OCR fallback for scanned/image-only PDFs. Tesseract.js is lazy-loaded
+// from a pinned CDN only when the user asks for OCR (internet required);
+// vendoring its WASM core + language data would bloat the repo by tens of
+// MB of binary files. Renders each page with PDF.js, OCRs Bangla+English.
+let _tesseractPromise = null;
+function loadTesseract() {
+  if (window.Tesseract) return Promise.resolve(window.Tesseract);
+  if (_tesseractPromise) return _tesseractPromise;
+  const cdns = [
+    'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.0/dist/tesseract.min.js',
+    'https://unpkg.com/tesseract.js@5.1.0/dist/tesseract.min.js',
+  ];
+  _tesseractPromise = new Promise((resolve, reject) => {
+    const tryLoad = (i) => {
+      if (i >= cdns.length) {
+        _tesseractPromise = null;
+        return reject(new Error('Could not load the OCR engine — internet connection required for OCR.'));
+      }
+      const s = document.createElement('script');
+      s.src = cdns[i];
+      s.onload = () => window.Tesseract ? resolve(window.Tesseract) : tryLoad(i + 1);
+      s.onerror = () => tryLoad(i + 1);
+      document.head.appendChild(s);
+    };
+    tryLoad(0);
+  });
+  return _tesseractPromise;
+}
+async function ocrPdfText(file, onProgress) {
+  const [doc, Tesseract] = await Promise.all([openPdf(file), loadTesseract()]);
+  try {
+    const pagesRead = Math.min(doc.numPages, OCR_MAX_PAGES);
+    const worker = await Tesseract.createWorker('eng+ben', 1, {
+      // Language data host verified working for eng+ben; the default
+      // jsdelivr data path timed out in testing.
+      langPath: 'https://tessdata.projectnaptha.com/4.0.0',
+      errorHandler: () => {},
+    });
+    try {
+      const pageTexts = [];
+      for (let i = 1; i <= pagesRead; i++) {
+        if (onProgress) onProgress(i, pagesRead, doc.numPages);
+        const page = await doc.getPage(i);
+        const viewport = page.getViewport({ scale: 2 });
+        const canvas = document.createElement('canvas');
+        canvas.width = viewport.width; canvas.height = viewport.height;
+        await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+        const { data } = await worker.recognize(canvas);
+        pageTexts.push((data.text || '').trim());
+        page.cleanup();
+      }
+      return { text: pageTexts.join('\n\n').replace(/\n{3,}/g, '\n\n').trim(),
+               pageCount: doc.numPages, pagesRead, truncated: doc.numPages > pagesRead };
+    } finally {
+      await worker.terminate();
+    }
+  } finally {
+    doc.destroy();
+  }
+}
+// Shared upload handler for both PDF inputs (Hackathon Judge + Problem
+// Statement Builder): extract with PDF.js, show clean text in the textarea
+// for verification, keep the garbled guard as a last resort, and offer OCR
+// when there is no usable text layer.
+async function handlePdfUpload(file, inputEl, opts) {
+  const bn = LANG === 'bn';
+  const status = opts.status;
+  const fill = (result, viaOcr) => {
+    $(opts.textarea).value = result.text;
+    let msg = bn
+      ? '✅ PDF theke problem statement pora hoyeche (' + result.pagesRead + ' page, ' + result.text.length + ' chars' + (viaOcr ? ', OCR diye' : '') + '). Niche text ta check kore nao, tarpor ' + opts.actionBn + ' chap dao.'
+      : '✅ Problem statement read from PDF (' + result.pagesRead + ' page(s), ' + result.text.length + ' chars' + (viaOcr ? ', via OCR' : '') + '). Review the text below, then ' + opts.actionEn + '.';
+    if (result.truncated) msg += bn
+      ? ' ⚠️ PDF ta boro bole prothom ' + result.pagesRead + '/' + result.pageCount + ' page pora hoyeche.'
+      : ' ⚠️ Large PDF: only the first ' + result.pagesRead + '/' + result.pageCount + ' pages were read.';
+    if (viaOcr) msg += bn ? ' OCR e vul thakte pare — requirement/marks gula miliye nao.' : ' OCR can make mistakes — verify requirements/marks.';
+    status.textContent = msg;
+  };
+  const offerOcr = (reasonBn, reasonEn) => {
+    status.innerHTML = '';
+    const span = document.createElement('span');
+    span.textContent = '⚠️ ' + (bn ? reasonBn : reasonEn) + ' ';
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'btn';
+    btn.textContent = bn ? '🔎 OCR diye PDF ta poro (internet lagbe)' : '🔎 Read it with OCR (needs internet)';
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      busy(status, bn ? 'OCR engine load hocche…' : 'Loading OCR engine…');
+      try {
+        const result = await ocrPdfText(file, (i, n) =>
+          busy(status, bn ? 'OCR cholche — page ' + i + '/' + n + '…' : 'OCR running — page ' + i + '/' + n + '…'));
+        if (result.text.length >= 20 && !hkIsGarbled(result.text)) fill(result, true);
+        else status.textContent = bn
+          ? '⚠️ OCR diyeo readable text pawa gelo na. Problem statement ta paste kore dao.'
+          : '⚠️ OCR could not read this PDF either. Please paste the problem statement.';
+      } catch (err) {
+        status.textContent = '⚠️ ' + err.message + (bn ? ' Problem statement ta paste kore dao.' : ' Please paste the problem statement.');
+      }
+    });
+    status.append(span, btn);
+  };
+  busy(status, bn ? 'PDF pora hocche…' : 'Reading PDF…');
+  try {
+    const result = await extractPdfText(file, (i, n) =>
+      busy(status, bn ? 'PDF pora hocche — page ' + i + '/' + n + '…' : 'Reading PDF — page ' + i + '/' + n + '…'));
+    if (result.text.length >= 20 && hkIsGarbled(result.text)) {
+      // Last-resort guard: never judge/build on garbage.
+      offerOcr(
+        'PDF theke ber kora text ekhono garbled/noshto mone hocche, tai ei text diye kaj korle vul result ashbe. OCR diye pore dekhte paro, ba readable text paste kore dao.',
+        'The extracted text still looks garbled/corrupted, so using it would give wrong results. Try OCR, or paste readable text.');
+    } else if (result.text.length >= 20) {
+      fill(result, false);
     } else {
-      status.textContent = LANG === 'bn'
-        ? 'Ei PDF theke text ber kora gelo na (scanned/complex hote pare). Problem statement ta niche paste kore dao.'
-        : 'Could not extract text from this PDF (it may be scanned/complex). Please paste the problem statement below.';
+      offerOcr(
+        'Ei PDF te kono text layer nai (scanned/image-only mone hocche), tai sorasori pora gelo na. OCR diye pora jete pare, ba problem statement ta paste kore dao.',
+        'This PDF has no text layer (looks scanned/image-only), so it cannot be read directly. Try OCR, or paste the problem statement.');
     }
   } catch (err) {
-    status.textContent = '⚠️ ' + err.message + (LANG === 'bn' ? ' — text paste kore dao.' : ' — please paste the text.');
+    inputEl.value = '';
+    const hints = {
+      password: bn ? 'Password chara ei PDF khola jabe na. Password diye abar upload koro, ba text paste kore dao.'
+                   : 'This PDF cannot be opened without its password. Upload again with the password, or paste the text.',
+      corrupt: bn ? 'File ta readable PDF na (noshto hote pare). Thik PDF upload koro, ba text paste kore dao.'
+                  : 'This is not a readable PDF (it may be corrupted). Upload a valid PDF, or paste the text.',
+      'too-large': bn ? 'PDF ta onek boro. Chhoto kore upload koro, ba text paste kore dao.'
+                      : 'This PDF is too large. Upload a smaller one, or paste the text.',
+    };
+    status.textContent = '⚠️ ' + err.message + ' ' + (hints[err.code] || (bn ? 'Text paste kore dao.' : 'Please paste the text.'));
   }
+}
+$('pbPdf').addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  handlePdfUpload(file, e.target, { textarea: 'pbText', status: $('pbStatus'),
+    actionBn: 'build', actionEn: 'build the starter' });
 });
 
 function parseStatement(text) {
