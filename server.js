@@ -119,9 +119,9 @@ class HttpError extends Error {
   }
 }
 
-function errorBody(code, message) {
+function errorBody(code, message, extra) {
   // `message` duplicated at top level for frontend compatibility.
-  return { error: { code, message }, message };
+  return { error: { code, message, ...(extra || {}) }, message };
 }
 
 // ---------------------------------------------------------------------------
@@ -500,6 +500,11 @@ async function handleAi(req, res, config) {
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), config.aiTimeoutMs);
+  // If the browser gives up (its per-call timeout fired / tab closed),
+  // stop paying for the upstream generation instead of running to the
+  // server timeout in the background.
+  let clientGone = false;
+  req.on('close', () => { if (!res.writableEnded) { clientGone = true; ctrl.abort(); } });
   try {
     // Only to the operator-configured AI_BASE_URL host; only our own headers.
     const r = await fetchSameOrigin(config.aiBase + '/chat/completions', {
@@ -516,6 +521,10 @@ async function handleAi(req, res, config) {
           { role: 'user', content: prompt },
         ],
         temperature: 0.4,
+        // Bounded output: the frontend splits long work into small
+        // file-by-file calls, so no single call needs unbounded tokens
+        // (unbounded generation is what made calls time out).
+        max_tokens: 4096,
       }),
     });
     const text = await readUpstreamText(r, 4 * 1024 * 1024);
@@ -527,19 +536,21 @@ async function handleAi(req, res, config) {
       return sendJson(req, res, 502, {
         configured: true,
         ...errorBody('ai_provider_error',
-          'AI provider error (' + r.status + '): ' + providerMsg),
+          'AI provider error (' + r.status + '): ' + providerMsg,
+          { providerStatus: r.status }),
       });
     }
     const out = data.choices && data.choices[0] && data.choices[0].message
       ? data.choices[0].message.content : '';
     return sendJson(req, res, 200, { configured: true, text: out || '' });
   } catch (e) {
+    if (clientGone) return; // nobody is listening; upstream already aborted
     const timedOut = e.name === 'AbortError';
     const seconds = Math.round(config.aiTimeoutMs / 1000);
     return sendJson(req, res, 502, {
       configured: true,
       ...errorBody(timedOut ? 'ai_timeout' : 'ai_unreachable', timedOut
-        ? 'AI provider timed out after ' + seconds + 's. The app falls back to heuristics for this team.'
+        ? 'AI provider timed out after ' + seconds + 's. Retry — completed work is kept.'
         : 'Could not reach AI provider.'),
     });
   } finally {

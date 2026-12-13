@@ -68,8 +68,13 @@ heuristics):
 ```
 
 Provider failure / timeout → HTTP 502 with `configured: true` and
-`error.code` of `ai_provider_error`, `ai_timeout`, or `ai_unreachable`.
-Upstream timeout defaults to 120 s (`AI_TIMEOUT_MS`).
+`error.code` of `ai_provider_error` (with `error.providerStatus`, so the
+frontend can retry only transient 429/5xx), `ai_timeout`, or
+`ai_unreachable`. Upstream timeout defaults to 120 s (`AI_TIMEOUT_MS`);
+output is capped (`max_tokens: 4096`) and a client disconnect aborts the
+upstream call. The frontend splits long work into small calls (Problem
+Builder code generation is file-by-file; portfolio edit is per-file) with
+per-call timeouts and bounded retry/backoff, preserving completed work.
 
 ### `GET /api/github?path=<url-encoded GitHub API path>`
 

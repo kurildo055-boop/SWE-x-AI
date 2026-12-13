@@ -5,6 +5,7 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const path = require('node:path');
+const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 
 const {
@@ -174,6 +175,11 @@ function startStub() {
         });
         res.setHeader('Content-Type', 'application/json');
         if (req.url.endsWith('/chat/completions')) {
+          if (upstreamHits[upstreamHits.length - 1].body.includes('FAIL429')) {
+            res.writeHead(429);
+            res.end(JSON.stringify({ error: { message: 'slow down' } }));
+            return;
+          }
           res.end(JSON.stringify({
             choices: [{ message: { content: 'stub AI reply' } }],
           }));
@@ -360,6 +366,7 @@ test('AI proxy: valid request, server model wins over client override', async ()
   assert.equal(hit.authorization, 'Bearer ' + AI_SECRET);
   const sent = JSON.parse(hit.body);
   assert.equal(sent.model, 'server-chosen-model');
+  assert.equal(sent.max_tokens, 4096); // bounded output: no unbounded generation
   assert.deepEqual(sent.messages, [
     { role: 'system', content: 'sys' },
     { role: 'user', content: 'hi' },
@@ -455,4 +462,71 @@ test('AI unconfigured: valid request -> 200 configured:false (contract)', async 
   } finally {
     proc.kill('SIGTERM');
   }
+});
+
+test('AI proxy: provider error carries providerStatus for client retry logic', async () => {
+  const r = await fetch(base + '/api/ai', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ system: 's', prompt: 'FAIL429 please' }),
+  });
+  assert.equal(r.status, 502);
+  const body = await r.json();
+  assert.equal(body.error.code, 'ai_provider_error');
+  assert.equal(body.error.providerStatus, 429);
+});
+
+// Problem Builder chunked-generation pure logic, extracted from the real
+// frontend source between its markers (same code the browser runs).
+function loadPbPure() {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const start = src.indexOf('// [pb-pure-start]');
+  const end = src.indexOf('// [pb-pure-end]');
+  assert.ok(start >= 0 && end > start, 'pb pure markers present');
+  const code = src.slice(start, end);
+  return new Function(code + '; return { pbHash, pbStripFences, pbValidateFile, pbGenSummary, pbZipFiles, PB_AI_FILE_NAMES };')();
+}
+
+test('pb: hash stable per statement, differs for a new statement (resume key)', () => {
+  const { pbHash } = loadPbPure();
+  assert.equal(pbHash('Build a library app'), pbHash('Build a library app'));
+  assert.notEqual(pbHash('Build a library app'), pbHash('Build a banking app'));
+});
+
+test('pb: fence stripping + per-file validation rejects unusable AI replies', () => {
+  const { pbStripFences, pbValidateFile } = loadPbPure();
+  assert.equal(pbStripFences('```js\nconst a = 1;\n```'), 'const a = 1;');
+  assert.equal(pbStripFences('plain'), 'plain');
+  const html = '<!DOCTYPE html><html><head><link rel="stylesheet" href="styles.css"></head>' +
+    '<body><main id="app">hello world hello</main><script src="app.js"></script></body></html>';
+  assert.equal(pbValidateFile('index.html', html), null);
+  assert.match(pbValidateFile('index.html', 'just some text, no document here at all, only words and more words to pass length'), /HTML/);
+  assert.equal(pbValidateFile('app.js', 'const x = 1; console.log(x); // padding padding padding padding padding padding'), null);
+  assert.match(pbValidateFile('app.js', 'const = broken syntax here for sure yes indeed ok padding padding padding'), /syntax/);
+  assert.match(pbValidateFile('styles.css', 'no braces in this response at all, just words and more words to pass the length check'), /CSS/);
+  assert.match(pbValidateFile('README.md', 'no heading in this readme response at all here, only plain words and more plain words'), /heading/);
+  assert.match(pbValidateFile('app.js', 'short'), /too short/);
+});
+
+test('pb: summary + ZIP from completed files, failed keeps labeled fallback', () => {
+  const { pbGenSummary, pbZipFiles } = loadPbPure();
+  const gen = { files: {
+    'index.html': { content: '<html>ai</html>', status: 'ai-done' },
+    'styles.css': { content: 'body{}', status: 'failed', error: 'AI call timed out after 60s' },
+    'app.js': { content: 'const a=1;', status: 'heuristic' },
+    'README.md': { content: '# Title', status: 'ai-done' },
+    'REQUIREMENTS.md': { content: '# Req', status: 'heuristic' },
+    // TEST-PLAN.md missing entirely
+  } };
+  const sum = pbGenSummary(gen.files);
+  assert.deepEqual(sum.done, ['index.html', 'README.md']);
+  assert.deepEqual(sum.failed, ['styles.css']);
+  assert.deepEqual(sum.pending, ['app.js']);
+  const zip = pbZipFiles(gen);
+  const names = zip.map(f => f.name);
+  assert.ok(names.includes('index.html') && names.includes('styles.css'));
+  assert.ok(!names.includes('TEST-PLAN.md'), 'missing file excluded from ZIP');
+  const report = zip.find(f => f.name === 'GENERATION-REPORT.md').content;
+  assert.match(report, /index\.html: AI-generated/);
+  assert.match(report, /styles\.css: heuristic fallback \(AI failed: AI call timed out/);
+  assert.match(report, /TEST-PLAN\.md: MISSING/);
 });

@@ -26,7 +26,7 @@ const I18N = {
     acHint:'Pick a path: what it is, where it is used, its future, skills, a step-by-step roadmap with progress checkboxes (saved in your browser), project ideas, and how to integrate it into software.',
     acOverall:'Overall progress',
     pbTitle:'Problem Statement Builder',
-    pbHint:'Upload a hackathon problem-statement PDF or paste the text. You get a requirement checklist, marking-criteria coverage, a build plan, generated starter code (ZIP), and a run/test plan.',
+    pbHint:'Upload a hackathon problem-statement PDF or paste the text. You get a requirement checklist, marking-criteria coverage and a build plan — then code is generated file by file with progress (completed files are saved, failures resume without regenerating), downloadable as a ZIP with a run/test plan.',
     pbPaste:'…or paste the problem statement', pbBuild:'Check requirements & build starter',
     pbHonest:'Honest note: generated code does not run inside this app. Download the ZIP and run it on your own machine (localhost) using the included run guide.',
     footer:'Built for learning, hackathons and shipping real software.' },
@@ -51,7 +51,7 @@ const I18N = {
     acHint:'Ekta path bachai koro: ki jinish, kothay kaje lage, future ki, skills, step-by-step roadmap progress checkbox shoho (browser e save thake), project idea, ar software e kivabe integrate korte hoy.',
     acOverall:'Overall progress',
     pbTitle:'Problem Statement Builder',
-    pbHint:'Hackathon problem statement er PDF upload koro ba text paste koro. Requirement checklist, marking-criteria coverage, build plan, generated starter code (ZIP), ar run/test plan paba.',
+    pbHint:'Hackathon problem statement er PDF upload koro ba text paste koro. Requirement checklist, marking-criteria coverage ar build plan paba — tarpor code file by file progress shoho generate hobe (completed file save thakbe, fail hole shudhu baki gula resume hobe), ZIP + run/test plan shoho.',
     pbPaste:'…ba problem statement paste koro', pbBuild:'Requirement check kore starter banao',
     pbHonest:'Honest note: generated code ei app er vitore run hoy na. ZIP download kore nijer machine e (localhost) run guide onujayi chalate hobe.',
     footer:'Learning, hackathon ar real software ship korar jonno banano.' }
@@ -107,19 +107,62 @@ fetch('/api/config').then(r => r.json()).then(cfg => {
 }).catch(() => { $('aiBadge').textContent = 'AI: unknown'; window.__swexConfig = null;
   if (window.__swexConfigReady) window.__swexConfigReady(); });
 
-// Ask the server-side AI proxy. Returns text, or null when not configured/failed.
-async function askAI(system, prompt, timeoutMs = 90000) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const r = await fetch('/api/ai', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ system, prompt }), signal: ctrl.signal });
-    const data = await r.json().catch(() => ({}));
-    if (data.configured && data.text) return data.text;
-    return null; // not configured / provider error / timeout -> caller falls back, labeled
-  } catch (_) { return null; } finally { clearTimeout(timer); }
-}
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+// Ask the server-side AI proxy with a per-call timeout and bounded retry
+// (exponential backoff + jitter) for TRANSIENT failures only: client
+// timeout/abort, network errors, HTTP 429 and 5xx (incl. the proxy's
+// ai_timeout / ai_unreachable / ai_provider_error with provider 429/5xx).
+// Non-transient failures (no AI key, bad request, provider 4xx) fail fast
+// so callers can fall back immediately instead of hanging. Long work must
+// be split into small calls by the caller (see Problem Builder code
+// generation, portfolio edit) — one giant call is what used to time out
+// with "could not confirm the result" and lose everything.
+// Returns { ok, text, error, code, attempts, retryable }.
+async function askAIResult(system, prompt, opts = {}) {
+  const timeoutMs = opts.timeoutMs || 60000;
+  const retries = opts.retries == null ? 1 : opts.retries;
+  let last = { ok: false, text: null, error: 'AI request failed', code: 'ai_failed', retryable: false };
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (attempt > 0) {
+      const wait = Math.min(8000, 900 * Math.pow(2, attempt - 1)) + Math.random() * 400;
+      if (opts.onRetry) opts.onRetry(attempt, Math.round(wait / 1000), last);
+      await sleep(wait);
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const r = await fetch('/api/ai', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ system, prompt }), signal: ctrl.signal });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok && data.configured && data.text) {
+        return { ok: true, text: data.text, error: null, code: null, attempts: attempt + 1, retryable: false };
+      }
+      const code = (data.error && data.error.code) || (data.configured ? 'ai_empty' : 'ai_not_configured');
+      const providerStatus = data.error && data.error.providerStatus;
+      const retryable = r.status === 429 || r.status >= 500 && code !== 'ai_provider_error'
+        ? true
+        : code === 'ai_timeout' || code === 'ai_unreachable' || code === 'ai_empty' ||
+          (code === 'ai_provider_error' && (providerStatus === 429 || providerStatus >= 500));
+      last = { ok: false, text: null, code, retryable,
+        error: (data.error && data.error.message) || data.message ||
+          (code === 'ai_empty' ? 'AI returned an empty response' : 'AI request failed (HTTP ' + r.status + ')') };
+    } catch (e) {
+      const timedOut = e && e.name === 'AbortError';
+      last = { ok: false, text: null, retryable: true,
+        code: timedOut ? 'ai_timeout' : 'ai_unreachable',
+        error: timedOut ? 'AI call timed out after ' + Math.round(timeoutMs / 1000) + 's'
+                        : 'Could not reach the AI proxy: ' + (e && e.message ? e.message : e) };
+    } finally { clearTimeout(timer); }
+    if (!last.retryable) break;
+  }
+  last.attempts = retries + 1;
+  return last;
+}
+// Back-compat wrapper: text, or null when not configured/failed.
+async function askAI(system, prompt, opts = {}) {
+  const r = await askAIResult(system, prompt, opts);
+  return r.ok ? r.text : null;
+}
 
 // ---------- GitHub fetching (via server proxy) ----------
 function parseRepoUrl(url) {
@@ -473,23 +516,69 @@ $('pfEditBtn').addEventListener('click', async () => {
       : 'AI editing needs AI_API_KEY configured in the server .env file (see README). Small edits like "make the accent blue" already work.';
     return;
   }
-  busy(status, LANG === 'bn' ? 'AI change apply korche…' : 'AI is applying your change…');
-  const reply = await askAI(
-    'You edit a portfolio website. Reply ONLY with three fenced code blocks labeled html, css, js containing the FULL updated files. No explanation.',
-    'Instruction: ' + instruction + '\n\n--- index.html ---\n' + portfolio.html +
-    '\n\n--- styles.css ---\n' + portfolio.css + '\n\n--- script.js ---\n' + portfolio.js);
-  if (!reply) { status.textContent = 'AI request failed. Check AI_API_KEY / AI_BASE_URL / AI_MODEL in .env.'; return; }
-  const grab = (label) => {
-    const m = reply.match(new RegExp('```' + label + '\\s*\\n([\\s\\S]*?)```'));
-    return m ? m[1].trim() : null;
-  };
-  const html = grab('html'), css = grab('css'), js = grab('js');
-  if (html) portfolio.html = html;
-  if (css) portfolio.css = css;
-  if (js) portfolio.js = js;
-  renderPortfolio(); updatePortfolioHistory();
-  toast(tx('AI change apply hoyeche', 'AI change applied'), 'success');
-  status.textContent = LANG === 'bn' ? 'Change apply hoyeche!' : 'Change applied!';
+  // File-by-file AI edit (was one giant 3-file call that timed out and
+  // lost everything): each file is its own call with timeout + retry,
+  // succeeded files apply immediately, and re-pressing Apply with the
+  // same instruction retries ONLY the failed files.
+  const bn = LANG === 'bn';
+  const files = [
+    { key: 'html', name: 'index.html' },
+    { key: 'css', name: 'styles.css' },
+    { key: 'js', name: 'script.js' },
+  ];
+  if (!window._pfEditPending || window._pfEditPending.instruction !== instruction) {
+    window._pfEditPending = { instruction, done: {}, originals: { ...portfolio } };
+  }
+  const pending = window._pfEditPending;
+  const todo = files.filter(f => !pending.done[f.key]);
+  $('pfEditBtn').disabled = true;
+  const applied = files.filter(f => pending.done[f.key]).map(f => f.name);
+  const failed = [];
+  try {
+    for (const f of todo) {
+      busy(status, bn
+        ? 'AI edit ' + (applied.length + failed.length + 1) + '/3: ' + f.name + '…'
+        : 'AI edit ' + (applied.length + failed.length + 1) + '/3: ' + f.name + '…');
+      const res = await askAIResult(
+        'You edit ONE file of a portfolio website. Reply with ONLY the complete updated ' +
+        f.name + ' content — no markdown fences, no explanation. If the instruction does ' +
+        'not affect this file, return it unchanged.',
+        'Instruction: ' + instruction +
+        '\n\n--- current ' + f.name + ' (edit this) ---\n' + pending.originals[f.key] +
+        '\n\n--- other files for context (do not return these) ---\n' +
+        files.filter(x => x.key !== f.key)
+          .map(x => '--- ' + x.name + ' ---\n' + String(pending.originals[x.key]).slice(0, 4000)).join('\n'),
+        { timeoutMs: 60000, retries: 2,
+          onRetry: (attempt, waitSec) => busy(status, bn
+            ? f.name + ' — AI call fail/timeout, ' + waitSec + 's por retry ' + attempt + '…'
+            : f.name + ' — AI call failed/timed out, retry ' + attempt + ' in ' + waitSec + 's…') });
+      const content = res.ok ? pbStripFences(res.text) : null;
+      const invalid = !res.ok ? res.error
+        : content.length < 30 ? 'response too short'
+        : f.key === 'html' && !/</.test(content) ? 'not HTML'
+        : f.key === 'js' ? (() => { try { new Function(content); return null; } catch (e) { return 'JS syntax error: ' + e.message; } })()
+        : null;
+      if (invalid) { failed.push(f.name + ' (' + invalid + ')'); continue; }
+      portfolio[f.key] = content;
+      pending.done[f.key] = true;
+      applied.push(f.name);
+      renderPortfolio(); updatePortfolioHistory();
+    }
+  } finally {
+    $('pfEditBtn').disabled = false;
+  }
+  if (failed.length) {
+    status.textContent = bn
+      ? '⚠️ Partial apply hoyeche. ✅ ' + (applied.join(', ') || 'ektao na') + ' · ⚠️ Fail: ' +
+        failed.join(', ') + '. Abar Apply chaple shudhu fail file gula retry hobe (hoye jawa gula na).'
+      : '⚠️ Partially applied. ✅ ' + (applied.join(', ') || 'none') + ' · ⚠️ Failed: ' +
+        failed.join(', ') + '. Press Apply again to retry only the failed files.';
+    toast(status.textContent, 'error');
+  } else {
+    window._pfEditPending = null;
+    toast(tx('AI change apply hoyeche', 'AI change applied'), 'success');
+    status.textContent = bn ? '✅ Change apply hoyeche (3/3 file)!' : '✅ Change applied (3/3 files)!';
+  }
 });
 
 // ---------- 2. Hackathon Judge (10 tests) ----------
@@ -904,7 +993,7 @@ async function hkExtractItemsAI(statement) {
   const reply = await askAI(
     'Extract the concrete, checkable requirements from this hackathon problem statement. ' +
     'Reply ONLY with JSON: {"requirements":[{"text":"short requirement","keywords":["keyword1","keyword2"]}]}. Max 15 requirements.',
-    statement.slice(0, 12000));
+    statement.slice(0, 12000), { timeoutMs: 45000, retries: 1 });
   if (!reply) return null;
   try {
     const j = JSON.parse(reply.match(/\{[\s\S]*\}/)[0]);
@@ -929,7 +1018,7 @@ async function hkJudgeTeamAI(p, items, bn) {
     '\nRequirements:\n' + items.map((x, i) => i + '. ' + x.text).join('\n') +
     '\nFiles (' + p.files.length + '): ' + p.files.slice(0, 150).join(', ') +
     '\nREADME excerpt: ' + (p.readme || '').slice(0, 3000) +
-    '\nKey files:\n' + (p.keyFiles || []).map(f => '--- ' + f.path + ' ---\n' + f.content.slice(0, 1500)).join('\n').slice(0, 6000));
+    '\nKey files:\n' + (p.keyFiles || []).map(f => '--- ' + f.path + ' ---\n' + f.content.slice(0, 1500)).join('\n').slice(0, 6000), { timeoutMs: 45000, retries: 1 });
   if (!reply) return null;
   try {
     const j = JSON.parse(reply.match(/\{[\s\S]*\}/)[0]);
@@ -1129,7 +1218,7 @@ async function hkJudgeOneTeam(team, ctx) {
     const reply = await askAI('You are a hackathon judge. Reply ONLY with JSON: {"innovation":0-10,"impact":0-10,"reason":"one sentence"}',
       'Project: ' + p.name + '\nDescription: ' + p.description + '\nTopics: ' + p.topics.join(', ') +
       '\nFiles (' + p.files.length + '): ' + p.files.slice(0, 60).join(', ') +
-      '\nREADME excerpt: ' + (p.readme || '').slice(0, 2500));
+      '\nREADME excerpt: ' + (p.readme || '').slice(0, 2500), { timeoutMs: 30000, retries: 1 });
     try {
       const j = JSON.parse(reply.match(/\{[\s\S]*\}/)[0]);
       innovation = Math.max(0, Math.min(10, Number(j.innovation)));
@@ -1471,16 +1560,16 @@ $('raBtn').addEventListener('click', async () => {
       const slots = document.querySelectorAll('.ai-slot');
       for (let i = 0; i < projects.length; i++) {
         const p = projects[i].p;
-        slots[i].innerHTML = '<p class="hint"><span class="spinner"></span>AI deep analysis…</p>';
+        slots[i].innerHTML = '<p class="hint"><span class="spinner"></span>AI deep analysis ' + (i + 1) + '/' + projects.length + '…</p>';
         const reply = await askAI(
           'You explain software repositories clearly. Answer in ' + (LANG === 'bn' ? 'Roman Bangla (Banglish)' : 'English') +
           ' with sections: Purpose, How it was built, Architecture, How parts connect (data flow), Strengths, Risks/next steps. Be specific and grounded in the evidence.',
           'Project: ' + p.name + '\nDescription: ' + p.description + '\nStack guess: ' + detectStack(p).join(', ') +
           '\nFiles (' + p.files.length + '): ' + p.files.slice(0, 200).join(', ') +
-          '\nREADME excerpt: ' + (p.readme || '').slice(0, 4000));
+          '\nREADME excerpt: ' + (p.readme || '').slice(0, 4000), { timeoutMs: 60000, retries: 1, onRetry: () => { slots[i].innerHTML = '<p class="hint"><span class="spinner"></span>' + (LANG === 'bn' ? 'AI analysis timeout/fail — retry hocche…' : 'AI analysis timed out/failed — retrying…') + '</p>'; } });
         slots[i].innerHTML = reply
           ? '<h3>🤖 AI deep analysis</h3><div style="white-space:pre-wrap">' + esc(reply) + '</div>'
-          : '<p class="hint">AI analysis unavailable (check .env).</p>';
+          : '<p class="hint">' + (LANG === 'bn' ? '⚠️ AI deep analysis ashe nai (timeout/provider error) — uporer heuristic analysis thik ache. Abar analyze chaple retry hobe.' : '⚠️ AI deep analysis did not arrive (timeout/provider error) — the heuristic analysis above is intact. Run analyze again to retry.') + '</p>';
       }
     }
   } catch (e) {
@@ -1826,70 +1915,415 @@ function parseStatement(text) {
     ]
   };
 }
-$('pbBtn').addEventListener('click', async () => {
-  const text = $('pbText').value.trim();
-  const status = $('pbStatus');
-  if (text.length < 40) {
-    status.textContent = LANG === 'bn' ? 'Age problem statement PDF upload ba paste koro.' : 'Upload or paste a problem statement first.';
-    return;
+// ---------- Problem Builder: chunked, resumable AI generation ----------
+// Previously ONE long AI call produced the whole plan and code generation
+// had no chunking at all — a single timeout ("could not confirm the
+// result") lost everything. Now: the plan is 2 small calls, code is
+// generated FILE BY FILE (index.html -> styles.css -> app.js -> README.md)
+// with per-file timeout + retry/backoff, live progress (file x/y), and
+// every completed file is preserved (in memory + localStorage) so a
+// failure or reload resumes only the missing/failed files — completed
+// files are never regenerated. The heuristic scaffold is built instantly
+// first, so the ZIP is downloadable even before/without AI, and a failed
+// AI file falls back to its heuristic version (labeled, never silent).
+// [pb-pure-start]
+function pbHash(text) {
+  let h = 5381;
+  const s = String(text || '');
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return 'pb' + h.toString(36) + '-' + s.length;
+}
+function pbStripFences(text) {
+  let t = String(text || '').trim();
+  const m = t.match(/^```[a-zA-Z0-9_-]*\s*\n([\s\S]*?)\n?```$/);
+  if (m) t = m[1].trim();
+  return t;
+}
+// Returns null when usable, else a short reason. Generated code is never
+// executed here — app.js is only syntax-checked via the Function parser.
+function pbValidateFile(name, content) {
+  const c = String(content || '');
+  if (c.trim().length < 60) return 'response too short / empty';
+  if (c.length > 80000) return 'response too large';
+  if (name === 'index.html') {
+    if (!/<(!doctype|html)[\s>]/i.test(c)) return 'not a complete HTML document';
+    if (!/styles\.css/.test(c) || !/app\.js/.test(c)) return 'missing styles.css / app.js link';
   }
-  if (hkIsGarbled(text)) {
-    status.textContent = LANG === 'bn'
-      ? '⚠️ Statement er text garbled/noshto mone hocche — ei text diye build korle vul result ashbe. Readable problem statement paste kore abar try koro.'
-      : '⚠️ This statement text looks garbled/corrupted — building from it would give wrong results. Paste a readable problem statement and try again.';
-    return;
+  if (name === 'styles.css' && !/[{}]/.test(c)) return 'not valid CSS';
+  if (name === 'app.js') {
+    try { new Function(c); } catch (e) { return 'JS syntax error: ' + e.message; }
   }
-  $('pbBtn').disabled = true;
-  busy(status, LANG === 'bn' ? 'Requirement + marking criteria check hocche…' : 'Checking requirements + marking criteria…');
-  const { requirements, marking } = parseStatement(text);
-  const bn = LANG === 'bn';
-  let aiPlan = null;
-  if (AI_CONFIGURED) {
-    aiPlan = await askAI(
-      'You are a hackathon mentor. Reply in ' + (bn ? 'Roman Bangla (Banglish)' : 'English') +
-      ' with: 1) Requirement checklist mapped to features, 2) Marking-criteria coverage plan, 3) Architecture, 4) Step-by-step build plan, 5) Test plan, 6) Demo script. Be concrete.',
-      'Problem statement:\n' + text.slice(0, 12000));
+  if (name === 'README.md' && !/^#\s/m.test(c)) return 'missing markdown heading';
+  return null;
+}
+const PB_AI_FILE_NAMES = ['index.html', 'styles.css', 'app.js', 'README.md'];
+function pbGenSummary(files) {
+  const done = [], failed = [], pending = [];
+  for (const name of PB_AI_FILE_NAMES) {
+    const f = files && files[name];
+    if (f && f.status === 'ai-done') done.push(name);
+    else if (f && f.status === 'failed') failed.push(name);
+    else pending.push(name);
   }
-  const title = (text.split('\n')[0] || 'Hackathon Project').slice(0, 80);
+  return { done, failed, pending, total: PB_AI_FILE_NAMES.length };
+}
+// ZIP contents: every file that has content (AI-generated, or the labeled
+// heuristic fallback) plus a generation report saying which is which.
+function pbZipFiles(gen) {
+  const order = ['index.html', 'styles.css', 'app.js', 'README.md', 'REQUIREMENTS.md', 'TEST-PLAN.md'];
+  const out = [];
+  const report = ['# Generation report', '',
+    'Generated by SWE-x-AI Problem Statement Builder (file-by-file, resumable).', ''];
+  for (const name of order) {
+    const f = gen.files[name];
+    if (f && f.content) {
+      out.push({ name, content: f.content });
+      report.push('- ' + name + ': ' + (f.status === 'ai-done' ? 'AI-generated ✓'
+        : f.status === 'failed' ? 'heuristic fallback (AI failed: ' + (f.error || 'unknown') + ')'
+        : 'heuristic scaffold'));
+    } else {
+      report.push('- ' + name + ': MISSING (not generated yet)');
+    }
+  }
+  report.push('', '## Run locally', '',
+    'Open index.html in a browser, or run `npx serve .` and open http://localhost:3000.');
+  out.push({ name: 'GENERATION-REPORT.md', content: report.join('\n') + '\n' });
+  return out;
+}
+// [pb-pure-end]
+
+const PB_GEN_KEY = 'swexai.pbgen.v1';
+const PB_CONTRACT =
+  'Shared file contract (every file MUST agree): index.html links styles.css and app.js; ' +
+  'element IDs: #app, #reqList, #featureGrid, #statusMsg; classes: .card .btn .hero .grid .tag .hint; ' +
+  'app.js renders the requirements into #reqList, builds the interactive feature demo into ' +
+  '#featureGrid, persists demo state in localStorage, and reports actions in #statusMsg. ' +
+  'Vanilla HTML/CSS/JS only — no frameworks, no CDN, no ES modules, no fetch() to local files; ' +
+  'it must work by opening index.html directly (file://) as well as via a static server.';
+const PB_FILE_ROLES = {
+  'index.html': 'Complete semantic HTML page: hero with the project title + one-line pitch, ' +
+    'a section per major requirement area (with the contract IDs), requirement checklist ' +
+    'section, and demo area. Link styles.css in <head> and app.js before </body>.',
+  'styles.css': 'Complete premium dark stylesheet for the contract classes/IDs: layout, hero, ' +
+    'cards, grid, buttons, tags, forms, responsive mobile rules, focus-visible states.',
+  'app.js': 'Complete vanilla JS implementing the core interactive demo of the requirements ' +
+    '(real working logic with sample data + localStorage persistence, not TODO stubs): render ' +
+    'requirements, feature interactions, input validation, status messages. No external calls.',
+  'README.md': 'Complete README: title, what it does, requirement coverage table, how to run ' +
+    'locally (open index.html or npx serve .), project structure, test checklist, demo script.',
+};
+let pbGen = null; // {key,title,statement,requirements,marking,aiPlan,planNote,files,running}
+
+function pbHeuristicFiles(title, requirements, marking) {
   const checklistMd = '# Requirement Checklist\n\n' + requirements.map(r => '- [ ] ' + r).join('\n') +
     '\n\n# Marking Criteria Coverage\n\n' + marking.map(m => '- [ ] ' + m).join('\n') + '\n';
-  const starterFiles = [
-    { name: 'README.md', content: '# ' + title + '\n\nGenerated starter by SWE-x-AI Problem Statement Builder.\n\n## Run locally\n\n```bash\n# Option A: just open index.html in a browser\n# Option B: serve it\nnpx serve .\n# then open http://localhost:3000\n```\n\n## Requirements\n\n' + requirements.map(r => '- ' + r).join('\n') + '\n\n## Marking criteria\n\n' + marking.map(m => '- ' + m).join('\n') + '\n' },
-    { name: 'index.html', content: '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="UTF-8">\n<meta name="viewport" content="width=device-width, initial-scale=1.0">\n<title>' + esc(title) + '</title>\n<link rel="stylesheet" href="styles.css">\n</head>\n<body>\n<header><h1>' + esc(title) + '</h1></header>\n<main id="app">\n  <!-- TODO: build each requirement from REQUIREMENTS.md here -->\n  <section class="card"><h2>Requirements</h2><ul id="reqList"></ul></section>\n</main>\n<script src="app.js"><\/script>\n</body>\n</html>\n' },
-    { name: 'styles.css', content: 'body{font-family:system-ui,sans-serif;margin:0;background:#0b0e17;color:#e8ebf5}\nheader{padding:32px 6vw}main{padding:0 6vw 48px}\n.card{background:#151b30;border-radius:16px;padding:22px}\n' },
-    { name: 'app.js', content: '// Starter logic — implement each requirement step by step.\nconst requirements = ' + JSON.stringify(requirements, null, 2) + ';\ndocument.getElementById("reqList").innerHTML =\n  requirements.map(r => "<li>" + r + "</li>").join("");\n' },
-    { name: 'REQUIREMENTS.md', content: checklistMd },
-    { name: 'TEST-PLAN.md', content: '# Test Plan\n\n' + requirements.map((r, i) => (i + 1) + '. Verify: ' + r + '\n   - Steps: …\n   - Expected: …').join('\n') + '\n\n## Demo script\n\n1. Problem in one sentence\n2. Live demo of the main flow\n3. How each marking criterion is covered\n4. Future work\n' },
-  ];
-  window._pbFiles = starterFiles;
+  const mk = (content) => ({ content, source: 'heuristic', status: 'heuristic', error: null });
+  return {
+    'README.md': mk('# ' + title + '\n\nGenerated starter by SWE-x-AI Problem Statement Builder.\n\n## Run locally\n\n```bash\n# Option A: just open index.html in a browser\n# Option B: serve it\nnpx serve .\n# then open http://localhost:3000\n```\n\n## Requirements\n\n' + requirements.map(r => '- ' + r).join('\n') + '\n\n## Marking criteria\n\n' + marking.map(m => '- ' + m).join('\n') + '\n'),
+    'index.html': mk('<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="UTF-8">\n<meta name="viewport" content="width=device-width, initial-scale=1.0">\n<title>' + esc(title) + '</title>\n<link rel="stylesheet" href="styles.css">\n</head>\n<body>\n<header class="hero"><h1>' + esc(title) + '</h1></header>\n<main id="app">\n  <section class="card"><h2>Requirements</h2><ul id="reqList"></ul></section>\n  <section class="card"><h2>Demo</h2><div id="featureGrid" class="grid"></div><p id="statusMsg" class="hint"></p></section>\n</main>\n<script src="app.js"><\/script>\n</body>\n</html>\n'),
+    'styles.css': mk('body{font-family:system-ui,sans-serif;margin:0;background:#0b0e17;color:#e8ebf5}\n.hero{padding:32px 6vw}main{padding:0 6vw 48px;display:grid;gap:18px}\n.card{background:#151b30;border-radius:16px;padding:22px}\n.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}\n.btn{background:#7c5cff;color:#fff;border:0;border-radius:10px;padding:10px 16px;cursor:pointer}\n.tag{display:inline-block;padding:3px 10px;border-radius:999px;background:#232b4d}\n.hint{color:#9aa3c0}\n'),
+    'app.js': mk('// Starter logic — implement each requirement step by step.\nconst requirements = ' + JSON.stringify(requirements, null, 2) + ';\ndocument.getElementById("reqList").innerHTML =\n  requirements.map(r => "<li>" + r + "</li>").join("");\ndocument.getElementById("statusMsg").textContent = "Starter ready — build each requirement from REQUIREMENTS.md.";\n'),
+    'REQUIREMENTS.md': mk(checklistMd),
+    'TEST-PLAN.md': mk('# Test Plan\n\n' + requirements.map((r, i) => (i + 1) + '. Verify: ' + r + '\n   - Steps: …\n   - Expected: …').join('\n') + '\n\n## Demo script\n\n1. Problem in one sentence\n2. Live demo of the main flow\n3. How each marking criterion is covered\n4. Future work\n'),
+  };
+}
+function pbPersist() {
+  if (!pbGen) return;
+  try {
+    const { running, ...save } = pbGen;
+    const json = JSON.stringify(save);
+    if (json.length < 900000) localStorage.setItem(PB_GEN_KEY, json);
+  } catch (_) { /* storage full/blocked: in-memory state still resumable this session */ }
+}
+function pbLoadSaved(key) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(PB_GEN_KEY) || 'null');
+    return saved && saved.key === key ? saved : null;
+  } catch (_) { return null; }
+}
+function pbSyncZip() { window._pbFiles = pbGen ? pbZipFiles(pbGen) : []; }
+
+function pbGenPanelHtml() {
+  const bn = LANG === 'bn';
+  const sum = pbGenSummary(pbGen.files);
+  const pct = Math.round(sum.done.length / sum.total * 100);
+  const rows = PB_AI_FILE_NAMES.map(name => {
+    const f = pbGen.files[name];
+    const badge = !f ? '⏳'
+      : f.status === 'ai-done' ? '✅ AI'
+      : f.status === 'running' ? '<span class="spinner"></span>' + (bn ? 'banacche…' : 'generating…')
+      : f.status === 'failed' ? '⚠️ ' + (bn ? 'fail (heuristic fallback ache)' : 'failed (heuristic fallback kept)')
+      : '⏳ ' + (bn ? 'baki' : 'pending');
+    return '<li><code>' + esc(name) + '</code> — ' + badge +
+      (f && f.status === 'failed' && f.error ? ' <span class="hint">(' + esc(f.error) + ')</span>' : '') + '</li>';
+  }).join('');
+  let summary = '';
+  if (sum.failed.length && !pbGen.running) {
+    summary = '<p class="hint warn">⚠️ ' + (bn
+      ? 'Kichu file generate hoy nai. ✅ Hoyeche: ' + (sum.done.join(', ') || 'ektao na') +
+        ' · ⚠️ Fail: ' + sum.failed.join(', ') +
+        '. Completed file gula save ache — "Baki file gula generate koro" chaple shudhu fail/baki gula abar try hobe, hoye jawa gula notun kore banabe na. ZIP ekhonoi download kora jabe (fail file e heuristic fallback thakbe, GENERATION-REPORT.md te lekha thakbe konta ki).'
+      : 'Some files did not generate. ✅ Done: ' + (sum.done.join(', ') || 'none') +
+        ' · ⚠️ Failed: ' + sum.failed.join(', ') +
+        '. Completed files are saved — "Generate remaining files" retries only failed/pending ones, never regenerating finished files. The ZIP can be downloaded now (failed files keep their heuristic fallback, labeled in GENERATION-REPORT.md).') + '</p>';
+  } else if (sum.done.length === sum.total) {
+    summary = '<p class="hint">✅ ' + (bn
+      ? 'Sob file AI diye generate hoyeche. ZIP download kore localhost e run koro.'
+      : 'All files AI-generated. Download the ZIP and run it locally.') + '</p>';
+  }
+  const allDone = sum.done.length === sum.total;
+  const btnLabel = allDone ? (bn ? '✅ Sob file generate hoyeche' : '✅ All files generated')
+    : sum.done.length || sum.failed.length
+      ? (bn ? '↻ Baki file gula generate koro (' + (sum.failed.length + sum.pending.length) + 'ta baki)'
+            : '↻ Generate remaining files (' + (sum.failed.length + sum.pending.length) + ' left)')
+      : (bn ? '🤖 Code Generate Koro (file by file)' : '🤖 Generate code (file by file)');
+  return '<div class="pb-gen" id="pbGenPanel">' +
+    '<h3>🛠️ ' + (bn ? 'Code generation' : 'Code generation') + ' — ' +
+      sum.done.length + '/' + sum.total + ' ' + (bn ? 'file shesh' : 'files done') + '</h3>' +
+    '<div class="progress-wrap" style="margin-top:6px"><div class="bar"><div style="width:' + pct + '%"></div></div>' +
+      '<strong>' + pct + '%</strong></div>' +
+    '<ul class="tight pb-file-list">' + rows + '</ul>' + summary +
+    (AI_CONFIGURED
+      ? '<p class="hint">' + (bn
+          ? 'Protek file alada AI call e bane — ekta timeout hole baki gula nosto hobe na, completed file save thakbe.'
+          : 'Each file is a separate AI call — one timeout never loses the rest; completed files stay saved.') + '</p>'
+      : '<p class="hint warn">' + (bn
+          ? 'AI key nai — heuristic scaffold ready ache, ZIP ekhonoi download kora jabe. AI code generation er jonno .env e AI_API_KEY dao.'
+          : 'No AI key — the heuristic scaffold is ready and the ZIP can be downloaded now. Set AI_API_KEY in .env for AI code generation.') + '</p>') +
+    '<div class="row wrap">' +
+      '<button class="btn primary" id="pbGenBtn" type="button"' +
+        (pbGen.running || allDone || !AI_CONFIGURED ? ' disabled' : '') + '>' +
+        (pbGen.running ? '<span class="spinner"></span>' + (bn ? 'Generate hocche…' : 'Generating…') : btnLabel) + '</button>' +
+      '<button class="btn" id="pbDownload" type="button">⬇ ' +
+        (bn ? 'Code ZIP download' : 'Download code ZIP') + '</button>' +
+      '<button class="btn" id="pbMdBtn" type="button">⬇ ' +
+        (bn ? 'Plan Markdown download' : 'Download plan (Markdown)') + '</button>' +
+    '</div></div>';
+}
+function pbBindGenPanel() {
+  const genBtn = $('pbGenBtn');
+  if (genBtn) genBtn.addEventListener('click', pbGenerateCode);
+  const dl = $('pbDownload');
+  if (dl) dl.addEventListener('click', () => { pbSyncZip(); SweZip.downloadZip('hackathon-starter.zip', window._pbFiles); });
+  const md = $('pbMdBtn');
+  if (md) md.addEventListener('click', () =>
+    downloadText('problem-statement-plan.md',
+      pbPlanMarkdown(pbGen.title, pbGen.requirements, pbGen.marking, pbGen.aiPlan)));
+}
+function pbRefreshGenPanel() {
+  const panel = $('pbGenPanel');
+  if (!panel || !pbGen) return;
+  panel.outerHTML = pbGenPanelHtml();
+  pbBindGenPanel();
+  pbSyncZip();
+}
+function pbRenderResults() {
+  const bn = LANG === 'bn';
   $('pbResults').innerHTML = `<div class="card">
-    <h2>🧩 ${esc(title)}</h2>
-    <h3>${bn ? '✅ Requirement checklist' : '✅ Requirement checklist'} (${requirements.length})</h3>
-    <ul class="tight">${requirements.map(r => '<li>' + esc(r) + '</li>').join('')}</ul>
-    <h3>${bn ? '🎯 Marking criteria coverage' : '🎯 Marking criteria coverage'}</h3>
-    <ul class="tight">${marking.map(m => '<li>' + esc(m) + '</li>').join('')}</ul>
-    ${aiPlan ? '<h3>🤖 AI build plan</h3><div style="white-space:pre-wrap">' + esc(aiPlan) + '</div>'
-             : '<p class="hint">' + (bn ? 'Heuristic plan (AI key nai). .env e AI_API_KEY dile full AI build plan ashbe.' : 'Heuristic plan (no AI key). Set AI_API_KEY in .env for a full AI build plan.') + '</p>'}
-    ${pbStructuredHtml(requirements, marking)}
-    <h3>${bn ? '▶️ Run / test plan' : '▶️ Run / test plan'}</h3>
+    <h2>🧩 ${esc(pbGen.title)}</h2>
+    <h3>✅ Requirement checklist (${pbGen.requirements.length})</h3>
+    <ul class="tight">${pbGen.requirements.map(r => '<li>' + esc(r) + '</li>').join('')}</ul>
+    <h3>🎯 Marking criteria coverage</h3>
+    <ul class="tight">${pbGen.marking.map(m => '<li>' + esc(m) + '</li>').join('')}</ul>
+    ${pbGen.aiPlan ? '<h3>🤖 AI build plan</h3><div style="white-space:pre-wrap">' + esc(pbGen.aiPlan) + '</div>'
+             : '<p class="hint">' + (bn ? 'Heuristic plan (AI key nai ba plan call fail koreche). Nicher structured plan ta kaj korbe; .env e AI_API_KEY dile AI plan + code generation ashbe.' : 'Heuristic plan (no AI key, or the plan call failed). The structured plan below still works; set AI_API_KEY in .env for the AI plan + code generation.') + '</p>'}
+    ${pbGen.planNote ? '<p class="hint warn">⚠️ ' + esc(pbGen.planNote) + '</p>' : ''}
+    ${pbStructuredHtml(pbGen.requirements, pbGen.marking)}
+    <h3>▶️ Run / test plan</h3>
     <pre class="code">1. Download the ZIP and unzip it
 2. Open index.html in your browser — or run:  npx serve .
 3. Open http://localhost:3000
 4. Work through REQUIREMENTS.md top to bottom
 5. Test each item with TEST-PLAN.md before the demo</pre>
     <p class="hint warn">${esc(t('pbHonest'))}</p>
-    <div class="row wrap">
-      <button class="btn primary" id="pbDownload">⬇ ${bn ? 'Starter code ZIP download' : 'Download starter code ZIP'}</button>
-      <button class="btn" id="pbMdBtn">⬇ ${bn ? 'Plan Markdown download' : 'Download plan (Markdown)'}</button>
-    </div>
+    ${pbGenPanelHtml()}
   </div>`;
-  $('pbDownload').addEventListener('click', () => SweZip.downloadZip('hackathon-starter.zip', window._pbFiles));
-  $('pbMdBtn').addEventListener('click', () =>
-    downloadText('problem-statement-plan.md', pbPlanMarkdown(title, requirements, marking, aiPlan)));
-  saveBuilderHistory(title, requirements, marking, starterFiles, text);
-  status.textContent = '';
-  $('pbBtn').disabled = false;
+  pbBindGenPanel();
+  pbSyncZip();
+}
+
+async function pbGenerateCode() {
+  const bn = LANG === 'bn';
+  const status = $('pbStatus');
+  if (!pbGen || pbGen.running) return;
+  if (!AI_CONFIGURED) {
+    status.textContent = bn
+      ? 'AI code generation er jonno .env e AI_API_KEY lagbe. Heuristic scaffold ZIP ekhonoi download kora jabe.'
+      : 'AI code generation needs AI_API_KEY in .env. The heuristic scaffold ZIP is downloadable now.';
+    return;
+  }
+  pbGen.running = true;
+  const todo = PB_AI_FILE_NAMES.filter(n => pbGen.files[n].status !== 'ai-done');
+  const total = PB_AI_FILE_NAMES.length;
+  try {
+    for (const name of todo) {
+      const doneSoFar = pbGenSummary(pbGen.files).done.length;
+      pbGen.files[name].status = 'running';
+      pbGen.files[name].error = null;
+      pbRefreshGenPanel();
+      busy(status, bn
+        ? 'File ' + (doneSoFar + 1) + '/' + total + ' banacche: ' + name + '…'
+        : 'Generating file ' + (doneSoFar + 1) + '/' + total + ': ' + name + '…');
+      const system = 'You are a senior hackathon developer generating ONE file of a small vanilla ' +
+        'HTML/CSS/JS project. Reply with ONLY the raw content of ' + name + ' — no markdown ' +
+        'fences, no explanation. Keep it complete, runnable and under ~350 lines.';
+      const prompt = 'Project: ' + pbGen.title + '\n\nProblem statement:\n' +
+        pbGen.statement.slice(0, 6000) +
+        '\n\nRequirements:\n' + pbGen.requirements.map((r, i) => (i + 1) + '. ' + r).join('\n') +
+        '\n\nMarking criteria:\n' + pbGen.marking.map(m => '- ' + m).join('\n') +
+        (pbGen.aiPlan ? '\n\nBuild plan (excerpt):\n' + pbGen.aiPlan.slice(0, 2500) : '') +
+        '\n\n' + PB_CONTRACT +
+        '\n\nGenerate ONLY ' + name + '. Role: ' + PB_FILE_ROLES[name];
+      let content = null, lastError = null;
+      // One correction round if the reply is unusable (fences/short/syntax).
+      for (let round = 0; round < 2 && !content; round++) {
+        const res = await askAIResult(system,
+          round === 0 ? prompt
+            : prompt + '\n\nYour previous reply was unusable (' + lastError +
+              '). Reply again with ONLY the complete raw ' + name + ' content.',
+          { timeoutMs: 60000, retries: 2,
+            onRetry: (attempt, waitSec) => busy(status, bn
+              ? name + ' — AI call fail/timeout, ' + waitSec + 's por retry ' + attempt + '… (completed file gula save ache)'
+              : name + ' — AI call failed/timed out, retry ' + attempt + ' in ' + waitSec + 's… (completed files are saved)') });
+        if (!res.ok) { lastError = res.error; break; }
+        const cleaned = pbStripFences(res.text);
+        const invalid = pbValidateFile(name, cleaned);
+        if (invalid) { lastError = invalid; continue; }
+        content = cleaned;
+      }
+      if (content) {
+        pbGen.files[name] = { content, source: 'ai', status: 'ai-done', error: null };
+      } else {
+        // Keep the heuristic version so the ZIP stays complete + runnable.
+        pbGen.files[name].status = 'failed';
+        pbGen.files[name].error = lastError || 'AI generation failed';
+      }
+      pbPersist();
+      pbRefreshGenPanel();
+    }
+  } finally {
+    pbGen.running = false;
+    pbPersist();
+    pbRefreshGenPanel();
+  }
+  const sum = pbGenSummary(pbGen.files);
+  status.textContent = sum.failed.length
+    ? (bn ? '⚠️ ' + sum.done.length + '/' + sum.total + ' file hoyeche (' + sum.done.join(', ') +
+            '), fail: ' + sum.failed.join(', ') + '. Completed gula save ache — baki gula abar try korte paro, ZIP-o ekhon download hobe.'
+          : '⚠️ ' + sum.done.length + '/' + sum.total + ' files done (' + sum.done.join(', ') +
+            '), failed: ' + sum.failed.join(', ') + '. Completed files are saved — retry the rest anytime; the ZIP downloads now too.')
+    : (bn ? '✅ Sob ' + sum.total + 'ta file generate hoyeche! ZIP download koro.'
+          : '✅ All ' + sum.total + ' files generated! Download the ZIP.');
+  if (typeof toast === 'function') {
+    toast(status.textContent, sum.failed.length ? 'error' : 'success');
+  }
+}
+
+$('pbBtn').addEventListener('click', async () => {
+  const text = $('pbText').value.trim();
+  const status = $('pbStatus');
+  const bn = LANG === 'bn';
+  if (pbGen && pbGen.running) {
+    status.textContent = bn ? 'Code generation cholche — shesh howa porjonto wait koro (completed file save hocche).'
+                            : 'Code generation is running — wait for it to finish (completed files are being saved).';
+    return;
+  }
+  if (text.length < 40) {
+    status.textContent = bn ? 'Age problem statement PDF upload ba paste koro.' : 'Upload or paste a problem statement first.';
+    return;
+  }
+  if (hkIsGarbled(text)) {
+    status.textContent = bn
+      ? '⚠️ Statement er text garbled/noshto mone hocche — ei text diye build korle vul result ashbe. Readable problem statement paste kore abar try koro.'
+      : '⚠️ This statement text looks garbled/corrupted — building from it would give wrong results. Paste a readable problem statement and try again.';
+    return;
+  }
+  $('pbBtn').disabled = true;
+  try {
+    const { requirements, marking } = parseStatement(text);
+    const title = (text.split('\n')[0] || 'Hackathon Project').slice(0, 80);
+    const key = pbHash(text);
+    // Same statement as before -> restore completed AI files (resume),
+    // never regenerate them. New statement -> fresh heuristic scaffold.
+    const saved = pbLoadSaved(key) || (pbGen && pbGen.key === key ? pbGen : null);
+    pbGen = {
+      key, title, statement: text, requirements, marking,
+      aiPlan: saved ? saved.aiPlan : null, planNote: null,
+      files: saved && saved.files ? saved.files : pbHeuristicFiles(title, requirements, marking),
+      running: false,
+    };
+    // Heuristic scaffold + requirements render instantly, before any AI call.
+    pbRenderResults();
+    pbPersist();
+    if (!AI_CONFIGURED) {
+      status.textContent = bn
+        ? '✅ Plan + heuristic starter ready (AI key nai). ZIP ekhonoi download kora jabe.'
+        : '✅ Plan + heuristic starter ready (no AI key). The ZIP can be downloaded now.';
+      saveBuilderHistory(title, requirements, marking, pbZipFiles(pbGen), text);
+      return;
+    }
+    // AI plan in 2 small chunks; a failed chunk never loses the other,
+    // the requirements, or the scaffold.
+    const langNote = 'Reply in ' + (bn ? 'Roman Bangla (Banglish)' : 'English') + '. Be concrete and brief.';
+    const chunks = [
+      { label: bn ? 'Plan 1/2: requirement + marking coverage…' : 'Plan 1/2: requirements + marking coverage…',
+        system: 'You are a hackathon mentor. ' + langNote +
+          ' Give: 1) Requirement checklist mapped to features, 2) Marking-criteria coverage plan (how to earn each mark).',
+        prompt: 'Problem statement:\n' + text.slice(0, 10000) },
+      { label: bn ? 'Plan 2/2: architecture + build/test plan…' : 'Plan 2/2: architecture + build/test plan…',
+        system: 'You are a hackathon mentor. ' + langNote +
+          ' Give: 1) Architecture (vanilla HTML/CSS/JS starter), 2) Step-by-step build plan, 3) Test plan, 4) Demo script.',
+        prompt: 'Problem statement:\n' + text.slice(0, 10000) +
+          '\n\nRequirements:\n' + requirements.map(r => '- ' + r).join('\n') },
+    ];
+    const parts = [], planErrors = [];
+    for (const chunk of chunks) {
+      busy(status, chunk.label);
+      const res = await askAIResult(chunk.system, chunk.prompt,
+        { timeoutMs: 45000, retries: 1,
+          onRetry: () => busy(status, chunk.label + (bn ? ' (retry hocche…)' : ' (retrying…)')) });
+      if (res.ok) parts.push(res.text.trim());
+      else planErrors.push(res.error);
+    }
+    if (parts.length) pbGen.aiPlan = parts.join('\n\n');
+    pbGen.planNote = planErrors.length
+      ? (bn ? 'AI plan er ' + planErrors.length + 'ta ongsho ashe nai (' + planErrors.join('; ') +
+              ') — baki plan + starter thik ache, code generation-o cholbe.'
+            : planErrors.length + ' AI plan section(s) did not arrive (' + planErrors.join('; ') +
+              ') — the rest of the plan + starter are fine, and code generation still works.')
+      : null;
+    pbRenderResults();
+    pbPersist();
+    saveBuilderHistory(title, requirements, marking, pbZipFiles(pbGen), text);
+    const sum = pbGenSummary(pbGen.files);
+    status.textContent = bn
+      ? '✅ Plan ready — ekhon "Code Generate Koro" chap dao (file by file banabe' +
+        (sum.done.length ? '; age theke ' + sum.done.length + 'ta file save ache, ogula notun kore banabe na' : '') + ').'
+      : '✅ Plan ready — now press "Generate code" (builds file by file' +
+        (sum.done.length ? '; ' + sum.done.length + ' file(s) already saved and will not be regenerated' : '') + ').';
+  } finally {
+    $('pbBtn').disabled = false;
+  }
 });
+// Reload-resume: restore an unfinished generation exactly where it stopped.
+setTimeout(() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(PB_GEN_KEY) || 'null');
+    if (!saved || !saved.statement || pbGen) return;
+    if ($('pbText').value.trim()) return; // user already typed something new
+    pbGen = { ...saved, running: false };
+    $('pbText').value = saved.statement;
+    pbRenderResults();
+    const sum = pbGenSummary(pbGen.files);
+    if (sum.done.length || sum.failed.length) {
+      $('pbStatus').textContent = LANG === 'bn'
+        ? '↻ Ager generation restore hoyeche: ' + sum.done.length + '/' + sum.total +
+          ' file shesh. Baki gula generate korte button chap dao — completed gula notun kore banabe na.'
+        : '↻ Previous generation restored: ' + sum.done.length + '/' + sum.total +
+          ' files done. Press the button to generate the rest — completed files will not be regenerated.';
+    }
+  } catch (_) { /* corrupted saved state: start clean */ }
+}, 0);
 
 
 // ============================================================
@@ -2767,7 +3201,7 @@ function raAfterRender(projects, mode) {
         'Question: ' + q + '\nProject: ' + p.name + '\nDescription: ' + (p.description || '') +
         '\nFiles (' + p.files.length + '): ' + p.files.slice(0, 220).join(', ') +
         '\nREADME excerpt: ' + (p.readme || '').slice(0, 3500) +
-        '\nKey files:\n' + keyFiles.map(f => '--- ' + f.path + ' ---\n' + f.content.slice(0, 1500)).join('\n').slice(0, 6000));
+        '\nKey files:\n' + keyFiles.map(f => '--- ' + f.path + ' ---\n' + f.content.slice(0, 1500)).join('\n').slice(0, 6000), { timeoutMs: 45000, retries: 1 });
       answer.textContent = reply || tx(
         'AI answer pawa gelo na (provider error/timeout). Evidence theke baniye bola hobe na — abar try koro.',
         'No AI answer (provider error/timeout). Nothing will be invented — try again.');

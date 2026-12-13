@@ -12,7 +12,7 @@ SWE-x-AI brings five developer workflows into one premium, local-first workspace
 | 🏆 **Hackathon Center** | Judge up to **500 team repositories** — problem-statement mode (requirement-by-requirement marking, why marks were lost, mistakes/gaps, rank explanations) or general 10-test mode; batch judging with progress, failure isolation, retry-failed, top-N winners, CSV/Markdown export |
 | 🔍 **Repository Intelligence** | Understand any GitHub repo or ZIP — purpose, architecture diagram, how parts connect, Production Readiness Score, security findings, local-run guide, Bangla ⇄ English, frontend+backend fullstack analysis, side-by-side comparison, Ask-Your-Repo (AI) |
 | 🎓 **AI Engineer Academy** | Master all **8 AI engineering paths** (ML, Deep Learning, Generative AI, AI Agents, Computer Vision, NLP, MLOps, Robotics) A-to-Z in Bangla/English — roadmaps, progress analytics, quizzes |
-| 🧩 **Problem Statement Builder** | Upload a hackathon problem-statement **PDF** (real PDF.js extraction, OCR fallback for scans) → requirements, marking criteria, user stories, architecture, API plan, milestones, testing checklist, starter code ZIP |
+| 🧩 **Problem Statement Builder** | Upload a hackathon problem-statement **PDF** (real PDF.js extraction, OCR fallback for scans) → requirements, marking criteria, user stories, architecture, API plan, milestones, testing checklist, then **file-by-file AI code generation** with progress — completed files are saved, a timeout/failure resumes only the missing files — ZIP + generation report |
 
 Plus a unified workspace: **Overview dashboard** with your real local activity, **My Projects**, **Reports** center, **Integrations** status, **Settings**, global search, and a **Ctrl/Cmd+K command palette**.
 
@@ -99,7 +99,7 @@ Zero-dependency Node HTTP server (`server.js`) serving a vanilla HTML/CSS/JS SPA
 - **Local-first, single-user.** No accounts/multi-tenancy yet — do not expose an instance with a paid AI key or broad GitHub token to the public internet (rate limiting helps, but there is no auth). The hosted-SaaS path (auth, Postgres, queues, billing) is designed in the docs and needs external infrastructure/credentials.
 - Judging/analysis is evidence-based (file tree, README, key files) — projects are not executed, so final hackathon decisions remain the organizer's.
 - OCR needs internet (CDN engine + language data) and is capped at 10 pages; verify OCR output before judging.
-- Generated starter code is a scaffold to run locally, not a finished production app.
+- Generated code is a runnable starter to run locally, not a finished production app. AI generation is chunked file-by-file with per-call timeout/retry; if a file fails, its heuristic fallback ships in the ZIP and is labeled in `GENERATION-REPORT.md` — press generate again to resume only the failed files.
 
 ## 📄 License
 
