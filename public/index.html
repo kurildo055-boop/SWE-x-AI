@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SWE-x-AI — Portfolio · Hackathon Judge · Repo Analysis · AI Academy</title>
+<meta name="description" content="SWE-x-AI: build portfolios, judge hackathons with 10 tests, analyze repositories (frontend+backend), and master 8 AI engineering paths.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🧠</text></svg>">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">🧠</div>
+    <div>
+      <h1>SWE-x-AI</h1>
+      <p data-i18n="tagline">Portfolio · Hackathon Judge · Repo Analysis · AI Academy</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <span id="aiBadge" class="badge" title="AI status">AI: …</span>
+    <button id="langToggle" class="btn ghost" title="Bangla / English">বাংলা</button>
+    <button id="themeToggle" class="btn ghost" title="Dark / Light">☀️</button>
+  </div>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button class="tab active" data-tab="portfolio" role="tab">🎨 <span data-i18n="tabPortfolio">Portfolio Builder</span></button>
+  <button class="tab" data-tab="hackathon" role="tab">🏆 <span data-i18n="tabHackathon">Hackathon Judge</span></button>
+  <button class="tab" data-tab="analysis" role="tab">🔍 <span data-i18n="tabAnalysis">Repo Analysis</span></button>
+  <button class="tab" data-tab="academy" role="tab">🎓 <span data-i18n="tabAcademy">AI Engineer Academy</span></button>
+</nav>
+
+<main>
+  <!-- ============ 1. PORTFOLIO BUILDER ============ -->
+  <section id="panel-portfolio" class="panel active">
+    <div class="grid two">
+      <form id="portfolioForm" class="card">
+        <h2 data-i18n="pfTitle">Your details</h2>
+        <label><span data-i18n="pfName">Full name</span><input name="name" required placeholder="Farhad Mu"></label>
+        <label><span data-i18n="pfRole">Role / headline</span><input name="role" placeholder="AI Engineer · Full-stack Developer"></label>
+        <label><span data-i18n="pfAbout">About you</span><textarea name="about" rows="3" placeholder="I build AI-powered software..."></textarea></label>
+        <label><span data-i18n="pfSkills">Skills (comma separated)</span><input name="skills" placeholder="Python, JavaScript, React, Machine Learning"></label>
+        <label><span data-i18n="pfProjects">Projects (one per line: Name | description | link)</span>
+          <textarea name="projects" rows="4" placeholder="SWE-x-AI | Repo analyzer + hackathon judge | https://github.com/Farhadmu/SWE-x-AI"></textarea></label>
+        <div class="row">
+          <label class="grow"><span>Email</span><input name="email" type="email" placeholder="you@example.com"></label>
+          <label class="grow"><span>GitHub</span><input name="github" placeholder="https://github.com/username"></label>
+        </div>
+        <div class="row">
+          <label class="grow"><span>LinkedIn</span><input name="linkedin" placeholder="https://linkedin.com/in/username"></label>
+          <label class="grow"><span data-i18n="pfColor">Accent color</span><input name="color" type="color" value="#7c5cff"></label>
+        </div>
+        <button class="btn primary" type="submit">✨ <span data-i18n="pfGenerate">Generate portfolio</span></button>
+        <p class="hint" data-i18n="pfHint">Generates complete HTML/CSS/JS. Preview it live, download the ZIP, then ask for changes below.</p>
+      </form>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 data-i18n="pfPreview">Live preview</h2>
+          <div>
+            <button id="pfDownload" class="btn" disabled>⬇ ZIP</button>
+            <button id="pfCopy" class="btn ghost" disabled data-i18n="copyHtml">Copy HTML</button>
+          </div>
+        </div>
+        <iframe id="pfFrame" title="Portfolio preview" sandbox="allow-scripts"></iframe>
+        <div class="edit-box">
+          <label><span data-i18n="pfEdit">Ask for a change (Bangla or English)</span>
+            <input id="pfInstruction" placeholder="e.g. hero section ta dark blue koro, add a blog section"></label>
+          <button id="pfEditBtn" class="btn" disabled data-i18n="pfApply">Apply change</button>
+          <p id="pfEditStatus" class="hint"></p>
+        </div>
+        <details>
+          <summary data-i18n="pfCode">Generated code</summary>
+          <div class="code-tabs">
+            <button class="chip active" data-code="html">index.html</button>
+            <button class="chip" data-code="css">styles.css</button>
+            <button class="chip" data-code="js">script.js</button>
+          </div>
+          <pre id="pfCodeView" class="code"></pre>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 2. HACKATHON JUDGE ============ -->
+  <section id="panel-hackathon" class="panel">
+    <div class="card">
+      <h2>🏆 <span data-i18n="hkTitle">Judge a hackathon</span></h2>
+      <p class="hint" data-i18n="hkHint">Add every team's repository. Each project is scored with 10 tests — 8 deterministic evidence checks from the repo itself, plus Innovation and Impact (AI-judged when an API key is configured, otherwise a clearly-labeled heuristic).</p>
+      <div id="teamRows"></div>
+      <div class="row wrap">
+        <button id="addTeam" class="btn ghost">+ <span data-i18n="hkAddTeam">Add team</span></button>
+        <label class="inline"><span data-i18n="hkTopN">Winners (top N)</span>
+          <input id="topN" type="number" min="1" value="3" style="width:70px"></label>
+        <button id="judgeBtn" class="btn primary">⚖️ <span data-i18n="hkJudge">Run 10 tests &amp; rank</span></button>
+      </div>
+      <p id="hkStatus" class="hint"></p>
+    </div>
+    <div id="hkResults"></div>
+  </section>
+
+  <!-- ============ 3. REPO ANALYSIS ============ -->
+  <section id="panel-analysis" class="panel">
+    <div class="card">
+      <h2>🔍 <span data-i18n="raTitle">Analyze a repository</span></h2>
+      <div class="row wrap">
+        <label class="inline"><input type="radio" name="raMode" value="single" checked> <span data-i18n="raSingle">Single repo</span></label>
+        <label class="inline"><input type="radio" name="raMode" value="fullstack"> <span data-i18n="raFullstack">Fullstack (frontend + backend)</span></label>
+        <label class="inline"><input type="radio" name="raMode" value="zip"> ZIP</label>
+      </div>
+      <div id="raSingleBox">
+        <label><span data-i18n="raRepoUrl">GitHub repository URL</span>
+          <input id="raUrl" placeholder="https://github.com/owner/repo"></label>
+      </div>
+      <div id="raFullstackBox" class="hidden">
+        <div class="row">
+          <label class="grow"><span>Frontend repo URL</span><input id="raFrontUrl" placeholder="https://github.com/owner/frontend"></label>
+          <label class="grow"><span>Backend repo URL</span><input id="raBackUrl" placeholder="https://github.com/owner/backend"></label>
+        </div>
+      </div>
+      <div id="raZipBox" class="hidden">
+        <label><span data-i18n="raZip">Project ZIP file</span><input id="raZipFile" type="file" accept=".zip"></label>
+      </div>
+      <button id="raBtn" class="btn primary">🔍 <span data-i18n="raAnalyze">Analyze</span></button>
+      <p id="raStatus" class="hint"></p>
+    </div>
+    <div id="raResults"></div>
+  </section>
+
+  <!-- ============ 4. AI ACADEMY ============ -->
+  <section id="panel-academy" class="panel">
+    <div class="card">
+      <h2>🎓 <span data-i18n="acTitle">AI Engineer — 8 career paths, A to Z</span></h2>
+      <p class="hint" data-i18n="acHint">Pick a path: what it is, where it is used, its future, skills, a step-by-step roadmap with progress checkboxes (saved in your browser), project ideas, and how to integrate it into software.</p>
+      <div id="academyGrid" class="academy-grid"></div>
+      <div class="progress-wrap">
+        <span data-i18n="acOverall">Overall progress</span>
+        <div class="bar"><div id="acOverallBar"></div></div>
+        <strong id="acOverallText">0%</strong>
+      </div>
+    </div>
+    <div id="academyDetail"></div>
+
+    <div class="card" id="problemBuilder">
+      <h2>🧩 <span data-i18n="pbTitle">Problem Statement Builder</span></h2>
+      <p class="hint" data-i18n="pbHint">Upload a hackathon problem-statement PDF or paste the text. You get a requirement checklist, marking-criteria coverage, a build plan, generated starter code (ZIP), and a run/test plan.</p>
+      <div class="row wrap">
+        <label class="grow"><span>PDF</span><input id="pbPdf" type="file" accept=".pdf"></label>
+      </div>
+      <label><span data-i18n="pbPaste">…or paste the problem statement</span>
+        <textarea id="pbText" rows="8" placeholder="Problem statement, requirements, marking criteria..."></textarea></label>
+      <button id="pbBtn" class="btn primary">🧩 <span data-i18n="pbBuild">Check requirements &amp; build starter</span></button>
+      <p id="pbStatus" class="hint"></p>
+      <p class="hint warn" data-i18n="pbHonest">Honest note: generated code does not run inside this app. Download the ZIP and run it on your own machine (localhost) using the included run guide.</p>
+    </div>
+    <div id="pbResults"></div>
+  </section>
+</main>
+
+<footer>
+  <p>SWE-x-AI · <span data-i18n="footer">Built for learning, hackathons and shipping real software.</span>
+  · <a href="https://github.com/Farhadmu/SWE-x-AI" target="_blank" rel="noopener">GitHub</a></p>
+</footer>
+
+<script src="zip.js"></script>
+<script src="academy-data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
