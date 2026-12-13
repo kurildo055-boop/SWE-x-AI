@@ -33,11 +33,14 @@
 - **Edit by instruction** in Bangla or English (e.g. *"accent blue koro"*, *"add a blog section"*) — full AI editing when an API key is configured, simple heuristic edits otherwise
 
 ### 2. 🏆 Hackathon Judge
-- Add unlimited teams (name + GitHub repo URL) — built for events with 100+ teams
+- Add teams one by one **or bulk-paste 110+ teams** (one per line: `Team name | GitHub URL`) — judging runs in **batches with a concurrency limit and live progress** (done/total, currently-judging teams, failure count), up to 500 teams per run
+- **Duplicate-safe:** the Judge button locks while a run is in progress, so double-clicks/retries can never create duplicate results; slow judging shows progress instead of a false failure
+- **Failure isolation:** one team's repo failing (bad URL, private repo, rate limit) never stops the rest — failed teams are listed with the exact reason and a **"Retry failed teams"** button that re-judges only those, merging into the same ranking
+- **Rate-limit aware:** GitHub 403/429 rate limits are detected explicitly (never silently judged on truncated/empty evidence), transient failures are retried, repo evidence is cached per session for consistent results, and partial evidence (e.g. a truncated huge file tree) is labeled in the results
 - Organizer chooses how many winners (**top N**)
 - **Two judging modes** — pick whichever fits your event:
 
-  **📋 With problem statement** — paste the problem statement teams built on, or upload its **PDF** (client-side text extraction, paste fallback). Optionally add your own **marking criteria** (one per line, e.g. `User authentication: 20`), set the **total marks**, and choose the **requirement-coverage weight** (default 60% requirement coverage + 40% project quality — the formula is shown in the results). Then:
+  **📋 With problem statement** — paste the problem statement teams built on, or upload its **PDF** (client-side text extraction, paste fallback). If PDF extraction comes out **garbled/mojibake** (broken font encoding), the app detects it and **stops with a clear message asking for pasted readable text** instead of marking against garbage. Optionally add your own **marking criteria** (one per line, e.g. `User authentication: 20`), set the **total marks**, and choose the **requirement-coverage weight** (default 60% requirement coverage + 40% project quality — the formula is shown in the results). Then:
   - Requirements are extracted from the statement (AI when a key is configured, clearly-labeled heuristic otherwise; organizer criteria are used as-is when provided)
   - Every project is checked **requirement-by-requirement** against repo evidence (file structure, README, key files): **✓ Covered** (full marks), **◐ Partial** (half), **✗ Missing** (0), each with an evidence note
   - Per-team detail: marks breakdown, requirement checklist table, **why marks were deducted**, **mistakes/gaps**, strengths, and improvement suggestions (Bangla/English)
@@ -169,10 +172,12 @@ cp .env.example .env
 ### Hackathon Judge
 1. Choose the mode: **📋 Judge with problem statement** or **⚖️ Without problem statement (general)**.
 2. *With statement:* upload the problem-statement **PDF** or paste it; optionally add marking criteria, total marks, and the requirement-coverage weight.
-3. Add each team with its repository URL (**Add team** as needed).
-4. Set **Winners (top N)** and click **Run 10 tests & rank**.
+3. Add each team with its repository URL (**Add team** as needed), or **bulk-paste** the whole list (one per line: `Team name | GitHub URL`) for 110+ team events.
+4. Set **Winners (top N)** and click **Run 10 tests & rank**. Watch the **live progress bar** — teams are judged in batches, and the button stays locked until the run finishes (no duplicate results).
 5. Winners are highlighted with medals. In statement mode, expand any team for its requirement-by-requirement marking, deductions, mistakes/gaps, and suggestions — and read **"who is ahead and why"** under the ranking. In general mode, expand any team for its 10-test breakdown.
-   - Tip: set `GITHUB_TOKEN` in `.env` for big events to avoid GitHub rate limits, and `AI_API_KEY` for AI requirement extraction/judging instead of heuristics.
+6. If some teams fail, they are listed separately with the reason — fix the cause and click **Retry failed teams**; only those are re-judged and merged into the ranking.
+   - ⚠️ **Large events (110+ teams): set `GITHUB_TOKEN` in `.env`** (and restart the server). Unauthenticated GitHub API access allows only ~60 requests/hour — a few teams — while a token raises it to ~5,000/hour. Without a token you will hit rate limits; the app will say so clearly and let you retry the failed teams after adding one.
+   - Tip: set `AI_API_KEY` for AI requirement extraction/judging instead of heuristics. If a problem-statement PDF extracts as garbled text, the app will stop and ask you to paste the readable statement instead.
 
 ### Repo Analysis
 1. Choose **Single repo**, **Fullstack (frontend + backend)**, or **ZIP**.

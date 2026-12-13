@@ -112,6 +112,14 @@
         </div>
         <p id="hkPdfStatus" class="hint"></p>
       </div>
+      <details id="hkBulkBox">
+        <summary><b>📥 Bulk add teams (110+ teams)</b> — <span data-i18n="hkBulkHint">paste one team per line: Team name | GitHub URL (or just the URL)</span></summary>
+        <textarea id="hkBulk" rows="6" placeholder="Team Alpha | https://github.com/team-alpha/project&#10;Team Beta | https://github.com/team-beta/project"></textarea>
+        <div class="row wrap">
+          <button id="hkBulkAdd" class="btn ghost" type="button">+ <span data-i18n="hkBulkAdd">Add all pasted teams</span></button>
+          <span class="hint" id="hkTeamCount"></span>
+        </div>
+      </details>
       <div id="teamRows"></div>
       <div class="row wrap">
         <button id="addTeam" class="btn ghost">+ <span data-i18n="hkAddTeam">Add team</span></button>
@@ -119,7 +127,16 @@
           <input id="topN" type="number" min="1" value="3" style="width:70px"></label>
         <button id="judgeBtn" class="btn primary">⚖️ <span data-i18n="hkJudge">Run 10 tests &amp; rank</span></button>
       </div>
-      <p id="hkStatus" class="hint"></p>
+      <p class="hint" data-i18n="hkScaleHint">110+ teams are judged in batches with live progress — one team failing does not stop the rest. For large events set GITHUB_TOKEN in .env to avoid GitHub rate limits.</p>
+      <div id="hkProgress" class="hk-progress hidden" aria-live="polite">
+        <div class="progress-wrap" style="margin-top:0">
+          <span id="hkProgressLabel">Judging…</span>
+          <div class="bar"><div id="hkProgressBar"></div></div>
+          <strong id="hkProgressText">0/0</strong>
+        </div>
+        <p class="hint" id="hkProgressDetail"></p>
+      </div>
+      <p id="hkStatus" class="hint" aria-live="polite"></p>
     </div>
     <div id="hkResults"></div>
   </section>

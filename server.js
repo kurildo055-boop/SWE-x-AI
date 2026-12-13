@@ -56,8 +56,11 @@ async function handleAi(req, res) {
   const system = String(payload.system || 'You are a helpful assistant.').slice(0, 4000);
   const prompt = String(payload.prompt || '').slice(0, 60000);
   if (!prompt) return sendJson(res, 400, { error: 'Missing prompt.' });
+  const aiCtrl = new AbortController();
+  const aiTimer = setTimeout(() => aiCtrl.abort(), 120000);
   try {
     const r = await fetch(AI_BASE + '/chat/completions', {
+      signal: aiCtrl.signal,
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + AI_KEY },
       body: JSON.stringify({
@@ -71,25 +74,40 @@ async function handleAi(req, res) {
     const text = data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '';
     return sendJson(res, 200, { configured: true, text });
   } catch (e) {
-    return sendJson(res, 502, { configured: true, error: 'Could not reach AI provider: ' + e.message });
-  }
+    const timedOut = e.name === 'AbortError';
+    return sendJson(res, 502, { configured: true, error: timedOut
+      ? 'AI provider timed out after 120s. The app falls back to heuristics for this team.'
+      : 'Could not reach AI provider: ' + e.message });
+  } finally { clearTimeout(aiTimer); }
 }
 
 // GitHub API proxy: GET /api/github?path=/repos/owner/name
 // Keeps optional GITHUB_TOKEN server-side and raises rate limits.
 async function handleGithub(req, res, url) {
   const p = url.searchParams.get('path') || '';
-  if (!/^\/[A-Za-z0-9_\-./]+$/.test(p) || p.includes('..')) return sendJson(res, 400, { error: 'Invalid GitHub API path.' });
+  // Allow a query string (e.g. /git/trees/main?recursive=1, /contents/x?ref=main)
+  // — rejecting it silently broke file-tree evidence fetching.
+  if (!/^\/[A-Za-z0-9_\-./]+(\?[A-Za-z0-9_\-./=&%]+)?$/.test(p) || p.includes('..')) return sendJson(res, 400, { error: 'Invalid GitHub API path.' });
+  const ghCtrl = new AbortController();
+  const ghTimer = setTimeout(() => ghCtrl.abort(), 30000);
   try {
     const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'SWE-x-AI' };
     if (GH_TOKEN) headers.Authorization = 'Bearer ' + GH_TOKEN;
-    const r = await fetch('https://api.github.com' + p, { headers });
+    const r = await fetch('https://api.github.com' + p, { headers, signal: ghCtrl.signal });
     const text = await r.text();
-    res.writeHead(r.status, { 'Content-Type': 'application/json' });
+    const outHeaders = { 'Content-Type': 'application/json' };
+    for (const h of ['x-ratelimit-limit', 'x-ratelimit-remaining', 'x-ratelimit-reset', 'retry-after']) {
+      const v = r.headers.get(h);
+      if (v) outHeaders[h] = v;
+    }
+    res.writeHead(r.status, outHeaders);
     res.end(text);
   } catch (e) {
-    return sendJson(res, 502, { error: 'GitHub request failed: ' + e.message });
-  }
+    const timedOut = e.name === 'AbortError';
+    return sendJson(res, 502, { error: timedOut
+      ? 'GitHub request timed out after 30s. Retry — already-judged teams are kept.'
+      : 'GitHub request failed: ' + e.message });
+  } finally { clearTimeout(ghTimer); }
 }
 
 const server = http.createServer(async (req, res) => {

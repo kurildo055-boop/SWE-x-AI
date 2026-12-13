@@ -18,6 +18,8 @@ const I18N = {
     hkStatement:'…or paste the problem statement',
     hkCriteria:'Marking criteria (optional, one per line — e.g. "User authentication: 20")',
     hkTotalMarks:'Total marks', hkReqWeight:'Requirement coverage weight %',
+    hkBulkHint:'paste one team per line: Team name | GitHub URL (or just the URL)', hkBulkAdd:'Add all pasted teams',
+    hkScaleHint:'110+ teams are judged in batches with live progress — one team failing does not stop the rest. For large events set GITHUB_TOKEN in .env to avoid GitHub rate limits.',
     raTitle:'Analyze a repository', raSingle:'Single repo', raFullstack:'Fullstack (frontend + backend)', raRepoUrl:'GitHub repository URL',
     raZip:'Project ZIP file', raAnalyze:'Analyze',
     acTitle:'AI Engineer — 8 career paths, A to Z',
@@ -41,6 +43,8 @@ const I18N = {
     hkStatement:'…ba problem statement paste koro',
     hkCriteria:'Marking criteria (optional, proti line e ekta — jemon "User authentication: 20")',
     hkTotalMarks:'Total marks', hkReqWeight:'Requirement coverage weight %',
+    hkBulkHint:'proti line e ekta team paste koro: Team er naam | GitHub URL (ba shudhu URL)', hkBulkAdd:'Paste kora sob team add koro',
+    hkScaleHint:'110+ team batch e batch e judge hobe live progress shoho — ekta team fail korle baki gula thambe na. Boro event er jonno .env e GITHUB_TOKEN dao, GitHub rate limit e atkabe na.',
     raTitle:'Repository analyze koro', raSingle:'Single repo', raFullstack:'Fullstack (frontend + backend)', raRepoUrl:'GitHub repository URL',
     raZip:'Project ZIP file', raAnalyze:'Analyze koro',
     acTitle:'AI Engineer — 8ta career path, A to Z',
@@ -90,23 +94,28 @@ const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c =>
 const busy = (el, msg) => { el.innerHTML = '<span class="spinner"></span>' + esc(msg); };
 
 let AI_CONFIGURED = false;
+let GH_TOKEN_CONFIGURED = false;
 fetch('/api/config').then(r => r.json()).then(cfg => {
   AI_CONFIGURED = !!cfg.aiConfigured;
+  GH_TOKEN_CONFIGURED = !!cfg.githubToken;
   const badge = $('aiBadge');
   badge.textContent = AI_CONFIGURED ? 'AI: ON (' + cfg.aiModel + ')' : 'AI: OFF (heuristics)';
   badge.classList.toggle('on', AI_CONFIGURED);
 }).catch(() => { $('aiBadge').textContent = 'AI: unknown'; });
 
 // Ask the server-side AI proxy. Returns text, or null when not configured/failed.
-async function askAI(system, prompt) {
+async function askAI(system, prompt, timeoutMs = 90000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const r = await fetch('/api/ai', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ system, prompt }) });
-    const data = await r.json();
+      body: JSON.stringify({ system, prompt }), signal: ctrl.signal });
+    const data = await r.json().catch(() => ({}));
     if (data.configured && data.text) return data.text;
-    return null;
-  } catch (_) { return null; }
+    return null; // not configured / provider error / timeout -> caller falls back, labeled
+  } catch (_) { return null; } finally { clearTimeout(timer); }
 }
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 // ---------- GitHub fetching (via server proxy) ----------
 function parseRepoUrl(url) {
@@ -114,37 +123,113 @@ function parseRepoUrl(url) {
   if (!m) return null;
   return { owner: m[1], repo: m[2].replace(/\.git$/, '') };
 }
-async function gh(path) {
-  const r = await fetch('/api/github?path=' + encodeURIComponent(path));
+// GitHub fetch with timeout, transient retry and explicit rate-limit errors.
+// A rate limit must never be silently treated as "empty repo / no evidence".
+async function gh(path, attempt = 0) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 25000);
+  let r;
+  try {
+    r = await fetch('/api/github?path=' + encodeURIComponent(path), { signal: ctrl.signal });
+  } catch (e) {
+    clearTimeout(timer);
+    if (attempt < 2) { await sleep(700 * (attempt + 1)); return gh(path, attempt + 1); }
+    const err = new Error('GitHub request failed (network/timeout): ' + e.message +
+      '. Check your connection and retry — already-judged teams are kept.');
+    err.transient = true;
+    throw err;
+  }
+  clearTimeout(timer);
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.message || ('GitHub API error ' + r.status));
-  return data;
+  if (r.ok) return data;
+  const remaining = r.headers.get('x-ratelimit-remaining');
+  const reset = Number(r.headers.get('x-ratelimit-reset') || 0);
+  const retryAfter = Number(r.headers.get('retry-after') || 0);
+  const msg = String(data.message || data.error || '');
+  const rateLimited = r.status === 429 ||
+    (r.status === 403 && (remaining === '0' || /rate limit/i.test(msg)));
+  if (rateLimited) {
+    // Short secondary-limit pause: wait once. Long primary limit: fail this
+    // team clearly (retryable) instead of judging on truncated evidence.
+    if (retryAfter > 0 && retryAfter <= 5 && attempt < 1) {
+      await sleep(retryAfter * 1000);
+      return gh(path, attempt + 1);
+    }
+    const resetTxt = reset ? ' Resets around ' + new Date(reset * 1000).toLocaleTimeString() + '.' : '';
+    const err = new Error('GitHub API rate limit hit.' + resetTxt +
+      (GH_TOKEN_CONFIGURED
+        ? ' Wait for the reset, then use "Retry failed teams".'
+        : ' Set GITHUB_TOKEN in .env (raises the limit a lot — strongly recommended for 110+ teams), restart the server, then use "Retry failed teams".'));
+    err.rateLimited = true; err.status = r.status;
+    throw err;
+  }
+  if (r.status >= 500 && attempt < 2) { await sleep(800 * (attempt + 1)); return gh(path, attempt + 1); }
+  const err = new Error(msg || ('GitHub API error ' + r.status));
+  err.status = r.status;
+  throw err;
 }
-// Returns a normalized "project" object used by analysis + judging.
+// Session cache: same repo is fetched once, even across retries / duplicate
+// team entries, so evidence is consistent between runs.
+const GH_PROJECT_CACHE = new Map();
 async function fetchGithubProject(url) {
   const parsed = parseRepoUrl(url);
   if (!parsed) throw new Error('Invalid GitHub URL: ' + url);
-  const { owner, repo } = parsed;
+  const key = (parsed.owner + '/' + parsed.repo).toLowerCase();
+  if (GH_PROJECT_CACHE.has(key)) return GH_PROJECT_CACHE.get(key);
+  const promise = fetchGithubProjectUncached(parsed);
+  GH_PROJECT_CACHE.set(key, promise);
+  try {
+    const project = await promise;
+    GH_PROJECT_CACHE.set(key, project);
+    return project;
+  } catch (e) {
+    GH_PROJECT_CACHE.delete(key); // failed fetches stay retryable
+    throw e;
+  }
+}
+// Returns a normalized "project" object used by analysis + judging.
+async function fetchGithubProjectUncached({ owner, repo }) {
+  const warnings = [];
   const meta = await gh('/repos/' + owner + '/' + repo);
   const branch = meta.default_branch || 'main';
-  let tree = [];
+  let tree = [], treeTruncated = false;
   try {
     const treeData = await gh('/repos/' + owner + '/' + repo + '/git/trees/' + encodeURIComponent(branch) + '?recursive=1');
     tree = (treeData.tree || []).filter(x => x.type === 'blob').map(x => x.path);
-  } catch (_) { /* empty repo / huge tree */ }
+    treeTruncated = !!treeData.truncated;
+    if (treeTruncated) warnings.push('GitHub truncated this very large file tree — evidence is partial and labeled as such.');
+  } catch (e) {
+    if (e.rateLimited) throw e; // never judge on silently-truncated evidence
+    if (e.status === 409 || /empty/i.test(e.message)) {
+      warnings.push('Repository is empty (no commits) — judged on that basis.');
+    } else {
+      throw new Error('Could not fetch file tree for ' + owner + '/' + repo + ': ' + e.message);
+    }
+  }
   let languages = {};
-  try { languages = await gh('/repos/' + owner + '/' + repo + '/languages'); } catch (_) {}
+  try { languages = await gh('/repos/' + owner + '/' + repo + '/languages'); }
+  catch (e) {
+    if (e.rateLimited) throw e;
+    warnings.push('Language breakdown unavailable: ' + e.message);
+  }
   let readme = '';
   try {
     const rd = await gh('/repos/' + owner + '/' + repo + '/readme');
-    if (rd.content) readme = decodeURIComponent(escape(atob(rd.content.replace(/\n/g, ''))));
-  } catch (_) {}
+    if (rd.content) {
+      const binary = atob(rd.content.replace(/\n/g, ''));
+      readme = new TextDecoder().decode(Uint8Array.from(binary, c => c.charCodeAt(0)));
+    }
+  } catch (e) {
+    if (e.rateLimited) throw e;
+    if (e.status !== 404) warnings.push('README fetch failed: ' + e.message);
+  }
   return {
     name: meta.full_name, owner, repo, branch,
     description: meta.description || '', url: meta.html_url,
     stars: meta.stargazers_count || 0, forks: meta.forks_count || 0,
     topics: meta.topics || [], createdAt: meta.created_at, pushedAt: meta.pushed_at,
-    files: tree, languages, readme, source: 'github'
+    files: tree, languages, readme, source: 'github',
+    evidenceWarnings: warnings, evidenceTruncated: treeTruncated,
   };
 }
 
@@ -405,11 +490,42 @@ function addTeamRow(name = '', url = '') {
     <label><span>GitHub repo URL</span>
       <input class="team-url" value="${esc(url)}" placeholder="https://github.com/team/project"></label>
     <button type="button" class="btn ghost remove-team" title="Remove">✕</button>`;
-  row.querySelector('.remove-team').addEventListener('click', () => row.remove());
+  row.querySelector('.remove-team').addEventListener('click', () => { row.remove(); hkUpdateTeamCount(); });
   $('teamRows').appendChild(row);
+  hkUpdateTeamCount();
+}
+function hkUpdateTeamCount() {
+  const n = [...document.querySelectorAll('.team-row')]
+    .filter(r => r.querySelector('.team-url').value.trim()).length;
+  const el = $('hkTeamCount');
+  if (el) el.textContent = n ? (LANG === 'bn' ? n + 'ta team ready' : n + ' team(s) ready') : '';
 }
 addTeamRow(); addTeamRow(); addTeamRow();
 $('addTeam').addEventListener('click', () => addTeamRow());
+$('teamRows').addEventListener('input', hkUpdateTeamCount);
+// Bulk import for large events: "Team name | URL" or bare URL, one per line.
+$('hkBulkAdd').addEventListener('click', () => {
+  const lines = $('hkBulk').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+  let added = 0;
+  // Drop still-empty starter rows so pasted teams do not leave blanks behind.
+  [...document.querySelectorAll('.team-row')]
+    .filter(r => !r.querySelector('.team-url').value.trim() && !r.querySelector('.team-name').value.trim())
+    .forEach(r => r.remove());
+  for (const line of lines) {
+    const urlMatch = line.match(/https?:\/\/[^\s|]+|github\.com\/[^\s|]+/i);
+    if (!urlMatch) continue;
+    let url = urlMatch[0];
+    if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+    const name = line.replace(urlMatch[0], '').replace(/[|\-–—:]+\s*$/, '').trim();
+    addTeamRow(name, url);
+    added++;
+  }
+  hkUpdateTeamCount();
+  $('hkStatus').textContent = added
+    ? (LANG === 'bn' ? added + 'ta team add hoyeche. Ekhon Judge chap dao.' : added + ' team(s) added. Now run judging.')
+    : (LANG === 'bn' ? 'Paste kora text e kono GitHub URL pawa gelo na. Proti line e: Team er naam | GitHub URL' : 'No GitHub URLs found in the pasted text. One per line: Team name | GitHub URL');
+  if (added) $('hkBulk').value = '';
+});
 
 // 8 deterministic evidence tests (each 0–10) + innovation & impact (0–10 each).
 function evidenceTests(p) {
@@ -678,6 +794,71 @@ function hkGapExplanation(ahead, behind, bn) {
   return (bn ? ahead.team + ' agay ache ' + behind.team + ' er cheye ' + diff + ' marks e. '
              : ahead.team + ' is ahead of ' + behind.team + ' by ' + diff + ' marks. ') + why;
 }
+
+// Detect garbled/mojibake PDF extraction. Judging on garbage text produces
+// garbage marks, so callers must STOP and ask for pasted readable text.
+// Legitimate English and Bangla (Bengali script) must pass.
+function hkGarbledStats(text) {
+  const str = String(text || '');
+  const chars = [...str];
+  const nonSpace = chars.filter(c => !/\s/.test(c));
+  if (!nonSpace.length) return { total: 0, badRatio: 1, mojibake: 0, readableRatio: 0 };
+  let bad = 0, readable = 0;
+  for (const c of nonSpace) {
+    const code = c.codePointAt(0);
+    const isControl = code < 32 || (code >= 127 && code <= 159);
+    const isReplacement = code === 0xFFFD;
+    const isPrivateUse = code >= 0xE000 && code <= 0xF8FF;
+    const isLetterOrNumber = /[\p{L}\p{M}\p{N}]/u.test(c);
+    const isCommonPunct = ".,;:!?()[]{}'\"-_/&%+@#*=<>\|~`$^•–—‘’“”".includes(c);
+    if (isControl || isReplacement || isPrivateUse) bad++;
+    else if (isLetterOrNumber || isCommonPunct) readable++;
+    else bad++; // stray symbols from broken font encoding
+  }
+  // Classic UTF-8-as-Latin1 mojibake sequences.
+  const mojibake = (str.match(/Ã[\u0080-\u00BF]|Â[\u0080-\u00BF]|â€|Ð[\u0080-\u00BF]|Ñ[\u0080-\u00BF]|æ|ç|ï¿½/g) || []).length;
+  return {
+    total: nonSpace.length,
+    badRatio: bad / nonSpace.length,
+    readableRatio: readable / nonSpace.length,
+    mojibake,
+    mojibakeRatio: mojibake / Math.max(1, nonSpace.length),
+  };
+}
+function hkIsGarbled(text) {
+  const str = String(text || '').trim();
+  if (str.length < 40) return false; // too short to judge; length checks handle it
+  const st = hkGarbledStats(str);
+  return st.badRatio > 0.08 || st.readableRatio < 0.82 || st.mojibakeRatio > 0.01;
+}
+// Batch queue with a concurrency limit: 110+ teams are processed in chunks,
+// progress is reported after every team, and one failure never kills the run.
+// Returns results in input order: {status:'ok',value} | {status:'error',error}.
+async function hkRunBatch(items, worker, opts = {}) {
+  const concurrency = Math.max(1, Math.min(opts.concurrency || 3, items.length || 1));
+  const results = new Array(items.length);
+  let next = 0, done = 0, failed = 0;
+  const active = new Set();
+  async function runner() {
+    while (next < items.length) {
+      const i = next++;
+      active.add(i);
+      if (opts.onProgress) opts.onProgress({ done, failed, total: items.length, active: [...active], started: i });
+      try {
+        results[i] = { status: 'ok', value: await worker(items[i], i) };
+      } catch (e) {
+        failed++;
+        results[i] = { status: 'error', error: e && e.message ? e.message : String(e) };
+      } finally {
+        active.delete(i);
+        done++;
+        if (opts.onProgress) opts.onProgress({ done, failed, total: items.length, active: [...active], finished: i });
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: concurrency }, runner));
+  return results;
+}
 // [hk-pure-end]
 
 // Fetch a few key files as extra requirement evidence (statement mode only,
@@ -699,7 +880,11 @@ async function hkFetchKeyFiles(p, items) {
       const binary = atob(data.content.replace(/\n/g, ''));
       const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
       out.push({ path, content: new TextDecoder().decode(bytes).slice(0, 4000) });
-    } catch (_) { /* evidence is best-effort */ }
+    } catch (e) {
+      if (e.rateLimited) throw e; // retryable, do not judge on partial evidence silently
+      p.evidenceWarnings = p.evidenceWarnings || [];
+      p.evidenceWarnings.push('Key file could not be fetched (' + path + '): ' + e.message);
+    }
   }
   return out;
 }
@@ -761,7 +946,14 @@ $('hkPdf').addEventListener('change', async (e) => {
   busy(status, LANG === 'bn' ? 'PDF theke text ber kora hocche…' : 'Extracting text from PDF…');
   try {
     const text = await extractPdfText(file);
-    if (text.length > 80) {
+    if (text.length > 80 && hkIsGarbled(text)) {
+      // Broken font encoding: judging on this garbage would produce garbage
+      // marks. Stop and ask for readable pasted text instead.
+      e.target.value = '';
+      status.textContent = LANG === 'bn'
+        ? '⚠️ Ei PDF theke ber kora text noshto/garbled (font encoding problem) — ei text diye judge korle vul result ashbe, tai theme gelam. Problem statement ta readable text hisebe paste kore dao.'
+        : '⚠️ The text extracted from this PDF is garbled (broken font encoding) — judging on it would produce wrong marks, so I stopped. Please paste the problem statement as readable text.';
+    } else if (text.length > 80) {
       $('hkStatement').value = text;
       status.textContent = (LANG === 'bn' ? 'PDF theke problem statement pawa geche (' : 'Problem statement extracted from PDF (') +
         text.length + ' chars). ' + (LANG === 'bn' ? 'Check kore judge chap dao.' : 'Review it, then run judging.');
@@ -779,6 +971,27 @@ function hkStatusBadge(status, bn) {
   if (status === 'covered') return '<span class="pass">✓ ' + (bn ? 'Covered' : 'Covered') + '</span>';
   if (status === 'partial') return '<span class="partial">◐ Partial</span>';
   return '<span class="fail">✗ ' + (bn ? 'Missing' : 'Missing') + '</span>';
+}
+
+function hkWarningsHtml(r, bn) {
+  const w = (r.project && r.project.evidenceWarnings) || [];
+  if (!w.length) return '';
+  return '<p class="hint warn">⚠️ ' + (bn ? 'Evidence note: ' : 'Evidence note: ') +
+    w.map(esc).join(' ') + '</p>';
+}
+function hkFailedHtml(results, bn) {
+  const failed = results.filter(r => r.error);
+  if (!failed.length) return '';
+  return `<div class="failed-box"><h3>⚠️ ${bn ? 'Je team gula judge kora gelo na' : 'Teams that could not be judged'} (${failed.length})</h3>
+    <ul class="tight">${failed.map(r => '<li><b>' + esc(r.team) + '</b> — ' + esc(r.error) + '</li>').join('')}</ul>
+    <p class="hint">${bn
+      ? 'Baki team gulor result thik ache — ranking shudhu successfully judged team der moddhe. Problem fix kore (jemon .env e GITHUB_TOKEN diye server restart) shudhu failed gula abar judge koro, duplicate hobe na.'
+      : 'Other teams were judged fine — ranking covers successfully judged teams only. Fix the cause (e.g. set GITHUB_TOKEN in .env and restart), then retry only the failed teams — no duplicates.'}</p>
+    <button class="btn" id="hkRetryFailed" type="button">↻ ${bn ? 'Failed team gula abar judge koro' : 'Retry failed teams'}</button></div>`;
+}
+function hkBindRetry() {
+  const btn = $('hkRetryFailed');
+  if (btn) btn.addEventListener('click', () => hkRetryFailedTeams());
 }
 function hkRenderStatementResults(results, meta) {
   const bn = LANG === 'bn';
@@ -828,6 +1041,7 @@ function hkRenderStatementResults(results, meta) {
       <summary><b>#${i + 1} ${esc(r.team)}</b> — ${r.scored.total}/${meta.totalMarks}
         (${bn ? 'requirement' : 'requirements'} ${r.scored.reqEarned}/${r.scored.reqMax} +
          quality ${r.scored.qualityEarned}/${r.scored.qualityMax})</summary>
+      ${hkWarningsHtml(r, bn)}
       <div class="progress-wrap"><span>${bn ? 'Requirement coverage' : 'Requirement coverage'}</span>
         <div class="bar"><div style="width:${r.scored.reqMax ? r.scored.reqEarned / r.scored.reqMax * 100 : 0}%"></div></div>
         <strong>${r.scored.reqEarned}/${r.scored.reqMax}</strong></div>
@@ -856,6 +1070,7 @@ function hkRenderStatementResults(results, meta) {
           <small>${esc(x.note)}</small><div class="bar"><div style="width:${x.score * 10}%"></div></div></div>`).join('')}</div>
       </details>
     </details>`).join('')}
+    ${hkFailedHtml(results, bn)}
     <p class="hint">${bn
       ? 'Note: requirement check repo evidence (file structure, README, key file) theke kora hoy — ' +
         (AI_CONFIGURED ? 'AI judge evidence pore verdict diyeche.' :
@@ -866,23 +1081,216 @@ function hkRenderStatementResults(results, meta) {
           'without an AI key this is heuristic keyword/evidence matching, so some partial/missing verdicts can be wrong. Set AI_API_KEY in .env for AI judging.') +
         ' The final decision stays with the organizer.'}</p>
   </div>`;
+  hkBindRetry();
+}
+
+// ---------- Hackathon judging run: batched, guarded, retryable ----------
+// One run at a time (duplicate clicks can never create duplicate results),
+// 110+ teams go through a concurrency-limited queue with live progress, and
+// failed teams can be retried alone without re-judging everyone else.
+let HK_JUDGING = false;
+let HK_LAST_RUN = null; // { ctx, results } results aligned with ctx.allTeams
+const HK_MAX_TEAMS = 500; // sane safety cap, well above 110
+
+function hkSetJudgingUI(running, bn) {
+  $('judgeBtn').disabled = running;
+  $('addTeam').disabled = running;
+  const bulk = $('hkBulkAdd'); if (bulk) bulk.disabled = running;
+  document.querySelectorAll('input[name=hkMode]').forEach(r => { r.disabled = running; });
+  $('judgeBtn').innerHTML = running
+    ? '⏳ ' + (bn ? 'Judge hocche… opekkha koro' : 'Judging… please wait')
+    : '⚖️ ' + esc(t('hkJudge'));
+  $('hkProgress').classList.toggle('hidden', !running);
+}
+function hkShowProgress(done, total, failed, activeNames, bn) {
+  $('hkProgressBar').style.width = (total ? Math.round(done / total * 100) : 0) + '%';
+  $('hkProgressText').textContent = done + '/' + total;
+  $('hkProgressLabel').textContent = bn ? 'Judge hocche (batch e)' : 'Judging (in batches)';
+  $('hkProgressDetail').textContent =
+    (activeNames.length ? (bn ? 'Ekhon cholche: ' : 'Now judging: ') + activeNames.join(', ') + ' · ' : '') +
+    (bn ? done + '/' + total + ' team shesh' : done + '/' + total + ' teams done') +
+    (failed ? (bn ? ' · ' + failed + 'ta fail (pore retry kora jabe)' : ' · ' + failed + ' failed (retryable)') : '');
+}
+
+async function hkJudgeOneTeam(team, ctx) {
+  const bn = LANG === 'bn';
+  const p = await fetchGithubProject(team.url);
+  const tests = evidenceTests(p);
+  let { innovation, impact } = heuristicInnovationImpact(p);
+  let judgeMode = bn ? 'heuristic (AI key nai)' : 'heuristic (no AI key)';
+  let aiVerdicts = null, aiInsights = null;
+  if (ctx.mode === 'statement') {
+    p.keyFiles = await hkFetchKeyFiles(p, ctx.items);
+    if (AI_CONFIGURED) {
+      const ai = await hkJudgeTeamAI(p, ctx.items, bn);
+      if (ai) {
+        innovation = Math.max(0, Math.min(10, Number(ai.innovation) || innovation));
+        impact = Math.max(0, Math.min(10, Number(ai.impact) || impact));
+        judgeMode = 'AI judge — ' + (ai.reason || '');
+        aiVerdicts = ai.verdicts;
+        aiInsights = { mistakes: ai.mistakes || [], strengths: ai.strengths || [],
+                       suggestions: ai.suggestions || [] };
+      } else {
+        judgeMode = bn ? 'heuristic (AI judge timeout/fail, tai fallback)' : 'heuristic (AI judge timed out/failed, fallback used)';
+      }
+    }
+  } else if (AI_CONFIGURED) {
+    const reply = await askAI('You are a hackathon judge. Reply ONLY with JSON: {"innovation":0-10,"impact":0-10,"reason":"one sentence"}',
+      'Project: ' + p.name + '\nDescription: ' + p.description + '\nTopics: ' + p.topics.join(', ') +
+      '\nFiles (' + p.files.length + '): ' + p.files.slice(0, 60).join(', ') +
+      '\nREADME excerpt: ' + (p.readme || '').slice(0, 2500));
+    try {
+      const j = JSON.parse(reply.match(/\{[\s\S]*\}/)[0]);
+      innovation = Math.max(0, Math.min(10, Number(j.innovation)));
+      impact = Math.max(0, Math.min(10, Number(j.impact)));
+      judgeMode = 'AI judge — ' + (j.reason || '');
+    } catch (_) {
+      judgeMode = bn ? 'heuristic (AI judge timeout/fail, tai fallback)' : 'heuristic (AI judge timed out/failed, fallback used)';
+    }
+  }
+  tests.push({ name:'Innovation', score: innovation, note: judgeMode });
+  tests.push({ name:'Impact', score: impact, note: judgeMode });
+  const total = Math.round(tests.reduce((sum, x) => sum + x.score, 0));
+  const result = { team: team.name || p.name, url: team.url, project: p, tests, total };
+  if (ctx.mode === 'statement') {
+    let verdicts = hkCheckRequirements(p, ctx.items, bn);
+    if (aiVerdicts) {
+      verdicts = verdicts.map((v, i) => {
+        const ai = aiVerdicts.find(x => Number(x.i) === i);
+        if (!ai || !['covered', 'partial', 'missing'].includes(ai.status)) return v;
+        return { ...v, status: ai.status,
+                 value: ai.status === 'covered' ? 1 : ai.status === 'partial' ? 0.5 : 0,
+                 evidence: 'AI judge: ' + (ai.evidence || v.evidence) };
+      });
+    }
+    result.scored = hkComputeMarks(verdicts, total, ctx.totalMarks, ctx.reqWeight);
+    result.insights = hkTeamInsights(result.scored, tests, bn);
+    if (aiInsights) {
+      result.insights.mistakes = [...new Set([...aiInsights.mistakes, ...result.insights.mistakes])].slice(0, 10);
+      result.insights.strengths = [...new Set([...aiInsights.strengths, ...result.insights.strengths])].slice(0, 10);
+      result.insights.suggestions = [...new Set([...aiInsights.suggestions, ...result.insights.suggestions])].slice(0, 10);
+    }
+  }
+  return result;
+}
+
+function hkRenderGeneralResults(results, topN) {
+  const bn = LANG === 'bn';
+  const medals = ['🥇', '🥈', '🥉'];
+  $('hkResults').innerHTML = `<div class="card"><h2>🏆 ${bn ? 'Result — Top ' + topN : 'Results — Top ' + topN}</h2>
+    <div class="table-scroll"><table><thead><tr><th>#</th><th>Team</th><th>Project</th><th>Score (/100)</th><th></th></tr></thead>
+    <tbody>${results.map((r, i) => `<tr class="${i < topN && r.total >= 0 ? 'winner' : ''}">
+      <td>${i < topN && r.total >= 0 ? '<span class="medal">' + (medals[i] || '🏅') + '</span>' : i + 1}</td>
+      <td><b>${esc(r.team)}</b></td>
+      <td>${r.project ? '<a href="' + esc(r.project.url) + '" target="_blank" rel="noopener">' + esc(r.project.name) + '</a>' : '<span class="fail">' + esc(r.error || '') + '</span>'}</td>
+      <td><b>${r.total >= 0 ? r.total : '—'}</b></td>
+      <td>${i < topN && r.total >= 0 ? '<span class="tag">🏆 Winner</span>' : ''}</td></tr>`).join('')}
+    </tbody></table></div>
+    ${results.filter(r => r.tests.length).map(r => `<details><summary><b>${esc(r.team)}</b> — 10 test breakdown (${r.total}/100)</summary>
+      ${hkWarningsHtml(r, bn)}
+      <div class="checks">${r.tests.map(x => `<div class="check"><b>${esc(x.name)}: ${x.score}/10</b><small>${esc(x.note)}</small>
+        <div class="bar"><div style="width:${x.score * 10}%"></div></div></div>`).join('')}</div></details>`).join('')}
+    ${hkFailedHtml(results, bn)}
+    <p class="hint">${bn
+      ? '8ta test repo evidence theke deterministic; Innovation + Impact ' + (AI_CONFIGURED ? 'AI judge diyeche.' : 'heuristic — .env e AI_API_KEY dile AI judge hobe.')
+      : '8 tests are deterministic from repo evidence; Innovation + Impact are ' + (AI_CONFIGURED ? 'AI-judged.' : 'heuristic — set AI_API_KEY in .env for AI judging.')}</p>
+  </div>`;
+  hkBindRetry();
+}
+
+function hkRenderAllResults() {
+  const { ctx, results } = HK_LAST_RUN;
+  const sorted = [...results].sort((a, b) => ctx.mode === 'statement'
+    ? (b.scored ? b.scored.total : -1) - (a.scored ? a.scored.total : -1)
+    : b.total - a.total);
+  if (ctx.mode === 'statement') {
+    const first = sorted.find(r => r.scored);
+    hkRenderStatementResults(sorted, {
+      topN: ctx.topN, items: ctx.items, source: ctx.itemSource,
+      totalMarks: ctx.totalMarks, reqWeight: ctx.reqWeight,
+      reqMax: first ? first.scored.reqMax : hkRound1(ctx.totalMarks * ctx.reqWeight / 100),
+      qualityMax: first ? first.scored.qualityMax : hkRound1(ctx.totalMarks * (100 - ctx.reqWeight) / 100),
+    });
+  } else {
+    hkRenderGeneralResults(sorted, ctx.topN);
+  }
+}
+
+// Judge the given team indices in batches; merge into HK_LAST_RUN.results.
+async function hkJudgeIndices(indices) {
+  const bn = LANG === 'bn';
+  const { ctx, results } = HK_LAST_RUN;
+  const batch = indices.map(i => ctx.allTeams[i]);
+  hkShowProgress(0, batch.length, 0, [], bn);
+  const settled = await hkRunBatch(batch,
+    (team) => hkJudgeOneTeam(team, ctx),
+    { concurrency: 3,
+      onProgress: ({ done, failed, total, active }) =>
+        hkShowProgress(done, total, failed,
+          active.map(i => batch[i].name || batch[i].url), bn) });
+  settled.forEach((outcome, k) => {
+    const i = indices[k];
+    const team = ctx.allTeams[i];
+    results[i] = outcome.status === 'ok'
+      ? outcome.value
+      : { team: team.name || team.url, url: team.url, error: outcome.error, tests: [], total: -1, scored: null };
+  });
+  const failedCount = results.filter(r => r && r.error).length;
+  const okCount = results.filter(r => r && !r.error).length;
+  $('hkStatus').textContent = bn
+    ? 'Judge shesh: ' + okCount + '/' + ctx.allTeams.length + ' team successfully judged' +
+      (failedCount ? ', ' + failedCount + 'ta fail koreche (niche karon + retry button ache).' : '.')
+    : 'Judging finished: ' + okCount + '/' + ctx.allTeams.length + ' teams judged successfully' +
+      (failedCount ? ', ' + failedCount + ' failed (reason + retry button below).' : '.');
+  hkRenderAllResults();
+}
+
+async function hkRetryFailedTeams() {
+  if (HK_JUDGING || !HK_LAST_RUN) return;
+  const bn = LANG === 'bn';
+  const indices = HK_LAST_RUN.results
+    .map((r, i) => (r && r.error ? i : -1)).filter(i => i >= 0);
+  if (!indices.length) return;
+  HK_JUDGING = true;
+  hkSetJudgingUI(true, bn);
+  try {
+    await hkJudgeIndices(indices);
+  } catch (e) {
+    $('hkStatus').textContent = '⚠️ ' + e.message + (bn
+      ? ' — ager result thik ache, abar retry korte paro.'
+      : ' — previous results are intact, you can retry again.');
+  } finally {
+    HK_JUDGING = false;
+    hkSetJudgingUI(false, bn);
+  }
 }
 
 $('judgeBtn').addEventListener('click', async () => {
+  const bn = LANG === 'bn';
+  const status = $('hkStatus');
+  if (HK_JUDGING) { // duplicate submission guard
+    status.textContent = bn
+      ? '⏳ Judge ekhono cholche — duplicate result erate abar chap deya bondho ache. Progress upore dekho.'
+      : '⏳ Judging is already running — duplicate submission is blocked. Watch the progress above.';
+    return;
+  }
   const teams = [...document.querySelectorAll('.team-row')].map(row => ({
     name: row.querySelector('.team-name').value.trim(),
     url: row.querySelector('.team-url').value.trim(),
   })).filter(x => x.url);
-  const status = $('hkStatus');
-  const bn = LANG === 'bn';
   if (teams.length < 2) { status.textContent = bn ? 'Kom pokkhe 2ta team er repo URL dao.' : 'Add at least 2 team repository URLs.'; return; }
+  if (teams.length > HK_MAX_TEAMS) {
+    status.textContent = bn
+      ? 'Ekbare sorbochcho ' + HK_MAX_TEAMS + ' team judge kora jabe — baki gula porer batch e dao.'
+      : 'At most ' + HK_MAX_TEAMS + ' teams per run — judge the rest in a second run.';
+    return;
+  }
   const topN = Math.max(1, parseInt($('topN').value, 10) || 1);
   const mode = document.querySelector('input[name=hkMode]:checked').value;
   const statement = $('hkStatement').value.trim();
   const criteriaText = $('hkCriteria').value.trim();
   const totalMarks = Math.max(1, parseInt($('hkTotalMarks').value, 10) || 100);
   const reqWeight = Math.max(0, Math.min(100, parseInt($('hkReqWeight').value, 10) || 0));
-  let items = [], itemSource = null;
   if (mode === 'statement') {
     if (statement.length < 40 && !criteriaText) {
       status.textContent = bn
@@ -890,115 +1298,47 @@ $('judgeBtn').addEventListener('click', async () => {
         : 'In problem-statement mode, paste/upload the statement or give marking criteria first — or switch to the general mode.';
       return;
     }
-    $('judgeBtn').disabled = true;
-    busy(status, bn ? 'Problem statement theke requirement ber kora hocche…' : 'Extracting requirements from the problem statement…');
-    const extracted = hkExtractItems(statement, criteriaText);
-    items = extracted.items; itemSource = extracted.source;
-    if (itemSource === 'heuristic' && AI_CONFIGURED) {
-      const aiItems = await hkExtractItemsAI(statement);
-      if (aiItems) { items = aiItems.items; itemSource = 'ai'; }
-    }
-    if (!items.length) {
-      status.textContent = bn ? 'Statement theke requirement ber kora gelo na. Aro details shoho statement dao ba marking criteria likhe dao.'
-                              : 'No requirements could be extracted. Give a more detailed statement or write marking criteria.';
-      $('judgeBtn').disabled = false;
+    if (statement && hkIsGarbled(statement)) {
+      status.textContent = bn
+        ? '⚠️ Problem statement er text garbled/noshto (PDF font encoding problem mone hocche) — ei text diye judge korle vul marking hobe, tai theme gelam. Readable statement paste kore abar try koro.'
+        : '⚠️ The problem statement text is garbled/corrupted (likely a PDF font-encoding problem) — judging on it would give wrong marks, so I stopped. Paste a readable statement and try again.';
       return;
     }
-  } else {
-    $('judgeBtn').disabled = true;
   }
-  const results = [];
-  for (const team of teams) {
-    busy(status, (bn ? 'Judge hocche: ' : 'Judging: ') + (team.name || team.url));
-    try {
-      const p = await fetchGithubProject(team.url);
-      const tests = evidenceTests(p);
-      let { innovation, impact } = heuristicInnovationImpact(p);
-      let judgeMode = bn ? 'heuristic (AI key nai)' : 'heuristic (no AI key)';
-      let aiVerdicts = null, aiInsights = null;
-      if (mode === 'statement') {
-        p.keyFiles = await hkFetchKeyFiles(p, items);
-        if (AI_CONFIGURED) {
-          const ai = await hkJudgeTeamAI(p, items, bn);
-          if (ai) {
-            innovation = Math.max(0, Math.min(10, Number(ai.innovation) || innovation));
-            impact = Math.max(0, Math.min(10, Number(ai.impact) || impact));
-            judgeMode = 'AI judge — ' + (ai.reason || '');
-            aiVerdicts = ai.verdicts;
-            aiInsights = { mistakes: ai.mistakes || [], strengths: ai.strengths || [],
-                           suggestions: ai.suggestions || [] };
-          }
-        }
-      } else if (AI_CONFIGURED) {
-        const reply = await askAI('You are a hackathon judge. Reply ONLY with JSON: {"innovation":0-10,"impact":0-10,"reason":"one sentence"}',
-          'Project: ' + p.name + '\nDescription: ' + p.description + '\nTopics: ' + p.topics.join(', ') +
-          '\nFiles (' + p.files.length + '): ' + p.files.slice(0, 60).join(', ') +
-          '\nREADME excerpt: ' + (p.readme || '').slice(0, 2500));
-        try {
-          const j = JSON.parse(reply.match(/\{[\s\S]*\}/)[0]);
-          innovation = Math.max(0, Math.min(10, Number(j.innovation)));
-          impact = Math.max(0, Math.min(10, Number(j.impact)));
-          judgeMode = 'AI judge — ' + (j.reason || '');
-        } catch (_) { /* keep heuristic */ }
+  HK_JUDGING = true;
+  hkSetJudgingUI(true, bn);
+  try {
+    let items = [], itemSource = null;
+    if (mode === 'statement') {
+      busy(status, bn ? 'Problem statement theke requirement ber kora hocche…' : 'Extracting requirements from the problem statement…');
+      const extracted = hkExtractItems(statement, criteriaText);
+      items = extracted.items; itemSource = extracted.source;
+      if (itemSource === 'heuristic' && AI_CONFIGURED) {
+        const aiItems = await hkExtractItemsAI(statement);
+        if (aiItems) { items = aiItems.items; itemSource = 'ai'; }
       }
-      tests.push({ name:'Innovation', score: innovation, note: judgeMode });
-      tests.push({ name:'Impact', score: impact, note: judgeMode });
-      const total = Math.round(tests.reduce((s, x) => s + x.score, 0));
-      const result = { team: team.name || p.name, project: p, tests, total };
-      if (mode === 'statement') {
-        let verdicts = hkCheckRequirements(p, items, bn);
-        if (aiVerdicts) {
-          verdicts = verdicts.map((v, i) => {
-            const ai = aiVerdicts.find(x => Number(x.i) === i);
-            if (!ai || !['covered', 'partial', 'missing'].includes(ai.status)) return v;
-            return { ...v, status: ai.status,
-                     value: ai.status === 'covered' ? 1 : ai.status === 'partial' ? 0.5 : 0,
-                     evidence: (bn ? 'AI judge: ' : 'AI judge: ') + (ai.evidence || v.evidence) };
-          });
-        }
-        result.scored = hkComputeMarks(verdicts, total, totalMarks, reqWeight);
-        result.insights = hkTeamInsights(result.scored, tests, bn);
-        if (aiInsights) {
-          result.insights.mistakes = [...new Set([...aiInsights.mistakes, ...result.insights.mistakes])].slice(0, 10);
-          result.insights.strengths = [...new Set([...aiInsights.strengths, ...result.insights.strengths])].slice(0, 10);
-          result.insights.suggestions = [...new Set([...aiInsights.suggestions, ...result.insights.suggestions])].slice(0, 10);
-        }
+      if (!items.length) {
+        status.textContent = bn ? 'Statement theke requirement ber kora gelo na. Aro details shoho statement dao ba marking criteria likhe dao.'
+                                : 'No requirements could be extracted. Give a more detailed statement or write marking criteria.';
+        return;
       }
-      results.push(result);
-    } catch (e) {
-      results.push({ team: team.name || team.url, error: e.message, tests: [], total: -1, scored: null });
     }
+    HK_LAST_RUN = {
+      ctx: { mode, items, itemSource, totalMarks, reqWeight, topN, allTeams: teams },
+      results: new Array(teams.length).fill(null),
+    };
+    $('hkResults').innerHTML = '';
+    await hkJudgeIndices(teams.map((_, i) => i));
+  } catch (e) {
+    // Whole-run failure (not per-team): say exactly what happened, keep any
+    // previous results on screen, and allow a safe retry.
+    status.textContent = '⚠️ ' + (bn ? 'Judge run ta shesh kora gelo na: ' : 'The judging run could not finish: ') +
+      e.message + (bn ? ' Kichu noshto hoy nai — abar Judge chap diye safe vabe retry korte paro.'
+                      : ' Nothing was corrupted — press Judge again to retry safely.');
+  } finally {
+    HK_JUDGING = false;
+    hkSetJudgingUI(false, bn);
   }
-  status.textContent = '';
-  $('judgeBtn').disabled = false;
-  if (mode === 'statement') {
-    results.sort((a, b) => (b.scored ? b.scored.total : -1) - (a.scored ? a.scored.total : -1));
-    const first = results.find(r => r.scored);
-    hkRenderStatementResults(results, {
-      topN, items, source: itemSource, totalMarks, reqWeight,
-      reqMax: first ? first.scored.reqMax : hkRound1(totalMarks * reqWeight / 100),
-      qualityMax: first ? first.scored.qualityMax : hkRound1(totalMarks * (100 - reqWeight) / 100),
-    });
-    return;
-  }
-  results.sort((a, b) => b.total - a.total);
-  const medals = ['🥇', '🥈', '🥉'];
-  $('hkResults').innerHTML = `<div class="card"><h2>🏆 ${bn ? 'Result — Top ' + topN : 'Results — Top ' + topN}</h2>
-    <table><thead><tr><th>#</th><th>Team</th><th>Project</th><th>${bn ? 'Score (/100)' : 'Score (/100)'}</th><th></th></tr></thead>
-    <tbody>${results.map((r, i) => `<tr class="${i < topN && r.total >= 0 ? 'winner' : ''}">
-      <td>${i < topN && r.total >= 0 ? '<span class="medal">' + (medals[i] || '🏅') + '</span>' : i + 1}</td>
-      <td><b>${esc(r.team)}</b></td>
-      <td>${r.project ? '<a href="' + esc(r.project.url) + '" target="_blank" rel="noopener">' + esc(r.project.name) + '</a>' : '<span class="fail">' + esc(r.error || '') + '</span>'}</td>
-      <td><b>${r.total >= 0 ? r.total : '—'}</b></td>
-      <td>${i < topN && r.total >= 0 ? '<span class="tag">🏆 Winner</span>' : ''}</td></tr>`).join('')}
-    </tbody></table>
-    ${results.filter(r => r.tests.length).map(r => `<details><summary><b>${esc(r.team)}</b> — 10 test breakdown (${r.total}/100)</summary>
-      <div class="checks">${r.tests.map(x => `<div class="check"><b>${esc(x.name)}: ${x.score}/10</b><small>${esc(x.note)}</small>
-        <div class="bar"><div style="width:${x.score * 10}%"></div></div></div>`).join('')}</div></details>`).join('')}
-    <p class="hint">${bn
-      ? '8ta test repo evidence theke deterministic; Innovation + Impact ' + (AI_CONFIGURED ? 'AI judge diyeche.' : 'heuristic — .env e AI_API_KEY dile AI judge hobe.')
-      : '8 tests are deterministic from repo evidence; Innovation + Impact are ' + (AI_CONFIGURED ? 'AI-judged.' : 'heuristic — set AI_API_KEY in .env for AI judging.')}</p>
-  </div>`;
 });
 
 // ---------- 3. Repo Analysis ----------
@@ -1237,7 +1577,12 @@ $('pbPdf').addEventListener('change', async (e) => {
   busy(status, LANG === 'bn' ? 'PDF theke text ber kora hocche…' : 'Extracting text from PDF…');
   try {
     const text = await extractPdfText(file);
-    if (text.length > 80) {
+    if (text.length > 80 && hkIsGarbled(text)) {
+      e.target.value = '';
+      status.textContent = LANG === 'bn'
+        ? '⚠️ Ei PDF theke ber kora text noshto/garbled (font encoding problem) — ei text diye build korle vul hobe, tai theme gelam. Problem statement ta readable text hisebe paste kore dao.'
+        : '⚠️ The text extracted from this PDF is garbled (broken font encoding) — building from it would be wrong, so I stopped. Please paste the problem statement as readable text.';
+    } else if (text.length > 80) {
       $('pbText').value = text;
       status.textContent = (LANG === 'bn' ? 'PDF theke text pawa geche (' : 'Extracted text from PDF (') + text.length + ' chars). ' +
         (LANG === 'bn' ? 'Check kore build chap dao.' : 'Review it, then build.');
@@ -1273,6 +1618,12 @@ $('pbBtn').addEventListener('click', async () => {
   const status = $('pbStatus');
   if (text.length < 40) {
     status.textContent = LANG === 'bn' ? 'Age problem statement PDF upload ba paste koro.' : 'Upload or paste a problem statement first.';
+    return;
+  }
+  if (hkIsGarbled(text)) {
+    status.textContent = LANG === 'bn'
+      ? '⚠️ Statement er text garbled/noshto mone hocche — ei text diye build korle vul result ashbe. Readable problem statement paste kore abar try koro.'
+      : '⚠️ This statement text looks garbled/corrupted — building from it would give wrong results. Paste a readable problem statement and try again.';
     return;
   }
   $('pbBtn').disabled = true;

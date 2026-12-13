@@ -107,3 +107,7 @@ footer{text-align:center;color:var(--muted);padding:24px;font-size:13px}
 details{margin:12px 0}
 details>summary{cursor:pointer;padding:8px 0}
 .card h4{margin:18px 0 6px}
+.hk-progress{border:1px dashed var(--border);border-radius:var(--radius);padding:14px 16px;margin-top:14px;background:var(--surface2)}
+.failed-box{border:1px solid var(--red);border-radius:var(--radius);padding:14px 18px;margin:16px 0;background:rgba(255,107,122,.07)}
+#hkBulkBox{margin:14px 0}
+#hkBulkBox summary{cursor:pointer;font-weight:600}
