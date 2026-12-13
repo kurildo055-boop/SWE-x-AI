@@ -63,6 +63,7 @@ function applyLang() {
   document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
   document.getElementById('langToggle').textContent = LANG === 'bn' ? 'English' : 'বাংলা';
   localStorage.setItem('swe-lang', LANG);
+  if (window.__swexRerender) window.__swexRerender();
 }
 document.getElementById('langToggle').addEventListener('click', () => {
   LANG = LANG === 'bn' ? 'en' : 'bn'; applyLang(); renderAcademy(); hkSyncMode();
@@ -73,19 +74,18 @@ const themeBtn = document.getElementById('themeToggle');
 function setTheme(th) {
   document.documentElement.dataset.theme = th;
   themeBtn.textContent = th === 'dark' ? '☀️' : '🌙';
+  themeBtn.setAttribute('aria-label', th === 'dark' ? 'Switch to light theme' : 'Switch to dark theme');
   localStorage.setItem('swe-theme', th);
+  const sel = document.getElementById('setTheme');
+  if (sel) sel.value = th;
 }
 themeBtn.addEventListener('click', () =>
   setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
 setTheme(localStorage.getItem('swe-theme') || 'dark');
 
-// ---------- tabs ----------
-document.querySelectorAll('.tab').forEach(tab => tab.addEventListener('click', () => {
-  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
-  document.querySelectorAll('.panel').forEach(x => x.classList.remove('active'));
-  tab.classList.add('active');
-  document.getElementById('panel-' + tab.dataset.tab).classList.add('active');
-}));
+// ---------- navigation ----------
+/* View routing (sidebar / bottom nav / command palette) lives in the
+   premium shell section at the bottom of this file: showView(view). */
 
 // ---------- helpers ----------
 const $ = (id) => document.getElementById(id);
@@ -101,7 +101,11 @@ fetch('/api/config').then(r => r.json()).then(cfg => {
   const badge = $('aiBadge');
   badge.textContent = AI_CONFIGURED ? 'AI: ON (' + cfg.aiModel + ')' : 'AI: OFF (heuristics)';
   badge.classList.toggle('on', AI_CONFIGURED);
-}).catch(() => { $('aiBadge').textContent = 'AI: unknown'; });
+  badge.classList.toggle('off', !AI_CONFIGURED);
+  window.__swexConfig = cfg;
+  if (window.__swexConfigReady) window.__swexConfigReady();
+}).catch(() => { $('aiBadge').textContent = 'AI: unknown'; window.__swexConfig = null;
+  if (window.__swexConfigReady) window.__swexConfigReady(); });
 
 // Ask the server-side AI proxy. Returns text, or null when not configured/failed.
 async function askAI(system, prompt, timeoutMs = 90000) {
@@ -425,13 +429,17 @@ $('portfolioForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const d = Object.fromEntries(new FormData(e.target).entries());
   portfolio = generatePortfolio(d);
+  pfApplyTemplate(d); // template variants override the generated CSS
   renderPortfolio();
+  savePortfolioHistory(d);
   $('pfEditStatus').textContent = LANG === 'bn'
     ? 'Portfolio ready! Preview dekho, ZIP download koro, ba niche change chao.'
     : 'Portfolio ready! Check the preview, download the ZIP, or ask for a change below.';
 });
 $('pfDownload').addEventListener('click', () => {
   if (!portfolio) return;
+  logActivity(tx('Portfolio ZIP download korecho', 'Downloaded a portfolio ZIP'));
+  toast(tx('Portfolio ZIP download hocche', 'Portfolio ZIP downloading'), 'success');
   SweZip.downloadZip('portfolio.zip', [
     { name: 'index.html', content: portfolio.html },
     { name: 'styles.css', content: portfolio.css },
@@ -440,7 +448,8 @@ $('pfDownload').addEventListener('click', () => {
   ]);
 });
 $('pfCopy').addEventListener('click', async () => {
-  if (portfolio) { await navigator.clipboard.writeText(portfolio.html); $('pfEditStatus').textContent = 'HTML copied.'; }
+  if (portfolio) { await navigator.clipboard.writeText(portfolio.html); $('pfEditStatus').textContent = 'HTML copied.';
+    toast(tx('HTML clipboard e copy hoyeche', 'HTML copied to clipboard'), 'success'); }
 });
 $('pfEditBtn').addEventListener('click', async () => {
   const instruction = $('pfInstruction').value.trim();
@@ -452,7 +461,8 @@ $('pfEditBtn').addEventListener('click', async () => {
       (instruction.toLowerCase().match(/blue|red|green|purple|orange|pink|teal|black/) || [])[0]];
   if (!AI_CONFIGURED && colorMatch) {
     portfolio.css = portfolio.css.replace(/--accent:#[0-9a-f]{6}/i, '--accent:' + (colorMatch[0] || colorMatch));
-    renderPortfolio();
+    renderPortfolio(); updatePortfolioHistory();
+    toast(tx('Accent color change hoyeche', 'Accent color updated'), 'success');
     status.textContent = (LANG === 'bn' ? 'Accent color change hoyeche (heuristic edit). Boro change er jonno .env e AI_API_KEY dao.'
       : 'Accent color changed (heuristic edit). For bigger changes, set AI_API_KEY in .env.');
     return;
@@ -477,7 +487,8 @@ $('pfEditBtn').addEventListener('click', async () => {
   if (html) portfolio.html = html;
   if (css) portfolio.css = css;
   if (js) portfolio.js = js;
-  renderPortfolio();
+  renderPortfolio(); updatePortfolioHistory();
+  toast(tx('AI change apply hoyeche', 'AI change applied'), 'success');
   status.textContent = LANG === 'bn' ? 'Change apply hoyeche!' : 'Change applied!';
 });
 
@@ -947,9 +958,9 @@ $('hkPdf').addEventListener('change', (e) => {
 });
 
 function hkStatusBadge(status, bn) {
-  if (status === 'covered') return '<span class="pass">✓ ' + (bn ? 'Covered' : 'Covered') + '</span>';
-  if (status === 'partial') return '<span class="partial">◐ Partial</span>';
-  return '<span class="fail">✗ ' + (bn ? 'Missing' : 'Missing') + '</span>';
+  if (status === 'covered') return '<span class="req-status verified">✓ ' + (bn ? 'Verified' : 'Verified') + '</span>';
+  if (status === 'partial') return '<span class="req-status partial-st">◐ Partial</span>';
+  return '<span class="req-status not-found">✗ ' + (bn ? 'Not found' : 'Not found') + '</span>';
 }
 
 function hkWarningsHtml(r, bn) {
@@ -971,6 +982,7 @@ function hkFailedHtml(results, bn) {
 function hkBindRetry() {
   const btn = $('hkRetryFailed');
   if (btn) btn.addEventListener('click', () => hkRetryFailedTeams());
+  hkInjectExportBar(); // CSV + Markdown report export for the leaderboard
 }
 function hkRenderStatementResults(results, meta) {
   const bn = LANG === 'bn';
@@ -1000,7 +1012,7 @@ function hkRenderStatementResults(results, meta) {
     <details><summary><b>${bn ? 'Requirement / marking criteria list' : 'Requirement / marking criteria list'} (${meta.items.length})</b></summary>
       <ol class="tight">${meta.items.map(x => '<li>' + esc(x.text) +
         (x.marks != null ? ' <span class="tag">' + x.marks + ' marks</span>' : '') + '</li>').join('')}</ol></details>
-    <div class="table-scroll"><table><thead><tr><th>#</th><th>Team</th><th>Project</th>
+    <div class="table-scroll"><table class="leaderboard"><thead><tr><th>#</th><th>Team</th><th>Project</th>
       <th>${bn ? 'Requirement marks' : 'Requirement marks'}</th>
       <th>${bn ? 'Quality marks' : 'Quality marks'}</th>
       <th>${bn ? 'Total' : 'Total'} (/${meta.totalMarks})</th><th></th></tr></thead>
@@ -1031,7 +1043,7 @@ function hkRenderStatementResults(results, meta) {
       <div class="table-scroll"><table><thead><tr><th>#</th><th>Requirement</th><th>Status</th>
         <th>${bn ? 'Marks' : 'Marks'}</th><th>Evidence</th></tr></thead>
       <tbody>${r.scored.verdicts.map((v, vi) => `<tr><td>${vi + 1}</td><td>${esc(v.text)}</td>
-        <td>${hkStatusBadge(v.status, bn)}</td><td><b>${v.earned}</b> / ${v.max}</td>
+        <td>${hkStatusBadge(v.status, bn)}</td><td><b>${v.earned}</b> / ${v.max}${v.lost > 0 ? ' <span class="lost-marks">(−' + v.lost + ')</span>' : ''}</td>
         <td><small>${esc(v.evidence)}</small></td></tr>`).join('')}</tbody></table></div>
       <h4>${bn ? '📉 Keno mark kom pelo (deductions)' : '📉 Why marks were deducted'}</h4>
       <ul class="tight">${r.insights.deductions.map(d => '<li>' + esc(d) + '</li>').join('')}</ul>
@@ -1157,7 +1169,7 @@ function hkRenderGeneralResults(results, topN) {
   const bn = LANG === 'bn';
   const medals = ['🥇', '🥈', '🥉'];
   $('hkResults').innerHTML = `<div class="card"><h2>🏆 ${bn ? 'Result — Top ' + topN : 'Results — Top ' + topN}</h2>
-    <div class="table-scroll"><table><thead><tr><th>#</th><th>Team</th><th>Project</th><th>Score (/100)</th><th></th></tr></thead>
+    <div class="table-scroll"><table class="leaderboard"><thead><tr><th>#</th><th>Team</th><th>Project</th><th>Score (/100)</th><th></th></tr></thead>
     <tbody>${results.map((r, i) => `<tr class="${i < topN && r.total >= 0 ? 'winner' : ''}">
       <td>${i < topN && r.total >= 0 ? '<span class="medal">' + (medals[i] || '🏅') + '</span>' : i + 1}</td>
       <td><b>${esc(r.team)}</b></td>
@@ -1222,6 +1234,7 @@ async function hkJudgeIndices(indices) {
     : 'Judging finished: ' + okCount + '/' + ctx.allTeams.length + ' teams judged successfully' +
       (failedCount ? ', ' + failedCount + ' failed (reason + retry button below).' : '.');
   hkRenderAllResults();
+  saveHackathonHistory();
 }
 
 async function hkRetryFailedTeams() {
@@ -1303,7 +1316,7 @@ $('judgeBtn').addEventListener('click', async () => {
       }
     }
     HK_LAST_RUN = {
-      ctx: { mode, items, itemSource, totalMarks, reqWeight, topN, allTeams: teams },
+      ctx: { mode, items, itemSource, totalMarks, reqWeight, topN, allTeams: teams, runId: 'hk-' + Date.now() },
       results: new Array(teams.length).fill(null),
     };
     $('hkResults').innerHTML = '';
@@ -1326,6 +1339,7 @@ document.querySelectorAll('input[name=raMode]').forEach(r => r.addEventListener(
   if (r.checked) {
     $('raSingleBox').classList.toggle('hidden', r.value !== 'single');
     $('raFullstackBox').classList.toggle('hidden', r.value !== 'fullstack');
+    $('raCompareBox').classList.toggle('hidden', r.value !== 'compare');
     $('raZipBox').classList.toggle('hidden', r.value !== 'zip');
   }
 }));
@@ -1384,6 +1398,7 @@ function projectCard(p, label) {
   const ex = heuristicExplanation(p, stack, LANG);
   const langs = topLanguages(p);
   const bn = LANG === 'bn';
+  const raIdx = raRegister(p);
   return `<div class="card">
     <div class="card-head"><h2>${label ? esc(label) + ' — ' : ''}${esc(p.name)}</h2>
       <div class="score-ring" style="--p:${score}"><span>${score}</span></div></div>
@@ -1395,7 +1410,13 @@ function projectCard(p, label) {
     <h3>${bn ? '🛠️ Kivabe banano hoise' : '🛠️ How it was built'}</h3><p>${esc(ex.howBuilt)}</p>
     <h3>${bn ? '🏗️ Architecture' : '🏗️ Architecture'}</h3><p>${esc(ex.architecture)}</p>
     <h3>${bn ? '🔗 Connection / data flow' : '🔗 Connections / data flow'}</h3><p>${esc(ex.connections)}</p>
+    <div class="lang-bars">${langs.map(l => `<div class="lang-bar-row"><span class="lb-name">${esc(l.name)}</span><div class="bar"><div style="width:${l.pct}%"></div></div><strong>${l.pct}%</strong></div>`).join('')}</div>
     <div class="ai-slot" data-project="${esc(p.name)}"></div>
+    <h3>${bn ? '🗺️ Architecture diagram (detected evidence theke)' : '🗺️ Architecture diagram (from detected evidence)'}</h3>
+    ${archDiagramHtml(p)}
+    <h3>${bn ? '🛡️ Security findings' : '🛡️ Security findings'}</h3>
+    <div class="security-slot" data-ra-idx="${raIdx}">${securityHtml(p)}</div>
+    ${askRepoHtml(raIdx)}
     <h3>${bn ? '✅ Production checks (10)' : '✅ Production checks (10)'}</h3>
     <div class="checks">${checks.map(c => `<div class="check"><b class="${c.pass ? 'pass' : 'fail'}">${c.pass ? '✓' : '✗'} ${esc(c.label)}</b><small>${esc(c.detail)}</small></div>`).join('')}</div>
     <h3>${bn ? '▶️ Local e run korar way' : '▶️ How to run locally'}</h3>
@@ -1426,13 +1447,23 @@ $('raBtn').addEventListener('click', async () => {
         languages: {}, readme: (front.readme || '') + '\n' + (back.readme || ''), source: 'fullstack'
       };
       projects.push({ p: combined, label: LANG === 'bn' ? 'Combined fullstack' : 'Combined fullstack' });
+    } else if (mode === 'compare') {
+      busy(status, LANG === 'bn' ? 'Dui repo fetch hocche…' : 'Fetching both repositories…');
+      const a = await fetchGithubProject($('raCompareA').value);
+      const b = await fetchGithubProject($('raCompareB').value);
+      projects = [{ p: a, label: 'Repo A' }, { p: b, label: 'Repo B' }];
     } else {
       const file = $('raZipFile').files[0];
       if (!file) throw new Error(LANG === 'bn' ? 'Age ZIP file select koro.' : 'Select a ZIP file first.');
       busy(status, LANG === 'bn' ? 'ZIP pora hocche…' : 'Reading ZIP…');
       projects = [{ p: await readZipProject(file), label: '' }];
     }
-    $('raResults').innerHTML = projects.map(x => projectCard(x.p, x.label)).join('');
+    $('raResults').innerHTML =
+      (mode === 'compare' ? compareSummaryHtml(projects[0].p, projects[1].p) : '') +
+      (mode === 'compare' || mode === 'fullstack'
+        ? '<div class="compare-grid">' + projects.map(x => projectCard(x.p, x.label)).join('') + '</div>'
+        : projects.map(x => projectCard(x.p, x.label)).join(''));
+    raAfterRender(projects, mode);
     status.textContent = AI_CONFIGURED ? '' :
       (LANG === 'bn' ? 'Heuristic analysis (AI key nai). .env e AI_API_KEY dile deep AI explanation ashbe.'
                      : 'Heuristic analysis (no AI key). Set AI_API_KEY in .env for a deep AI explanation.');
@@ -1454,6 +1485,7 @@ $('raBtn').addEventListener('click', async () => {
     }
   } catch (e) {
     status.textContent = '⚠️ ' + e.message;
+    toast(e.message, 'error');
   }
   $('raBtn').disabled = false;
 });
@@ -1487,6 +1519,7 @@ function renderAcademy() {
   const total = all.reduce((s, x) => s + x.total, 0), done = all.reduce((s, x) => s + x.done, 0);
   $('acOverallBar').style.width = (total ? done / total * 100 : 0) + '%';
   $('acOverallText').textContent = done + '/' + total + ' (' + (total ? Math.round(done / total * 100) : 0) + '%)';
+  renderAcademyAnalytics();
   if (openPath) renderAcademyDetail();
 }
 function renderAcademyDetail() {
@@ -1511,6 +1544,7 @@ function renderAcademyDetail() {
     <ul class="tight">${path.projects.map(p => '<li>' + esc(L(p)) + '</li>').join('')}</ul>
     <h3>${bn ? 'Software e kivabe integrate korba' : 'How to integrate it into software'}</h3>
     <p>${esc(L(path.integration))}</p>
+    ${quizHtml(path)}
   </div>`;
   $('academyDetail').querySelectorAll('input[type=checkbox]').forEach(cb =>
     cb.addEventListener('change', () => {
@@ -1519,7 +1553,8 @@ function renderAcademyDetail() {
       localStorage.setItem(PROGRESS_KEY, JSON.stringify(progress2));
       renderAcademy();
     }));
-  $('academyDetail').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  bindQuiz(path);
+  $('academyDetail').scrollIntoView({ behavior: motionReduced() ? 'auto' : 'smooth', block: 'start' });
 }
 
 // ---------- Problem Statement Builder ----------
@@ -1835,6 +1870,7 @@ $('pbBtn').addEventListener('click', async () => {
     <ul class="tight">${marking.map(m => '<li>' + esc(m) + '</li>').join('')}</ul>
     ${aiPlan ? '<h3>🤖 AI build plan</h3><div style="white-space:pre-wrap">' + esc(aiPlan) + '</div>'
              : '<p class="hint">' + (bn ? 'Heuristic plan (AI key nai). .env e AI_API_KEY dile full AI build plan ashbe.' : 'Heuristic plan (no AI key). Set AI_API_KEY in .env for a full AI build plan.') + '</p>'}
+    ${pbStructuredHtml(requirements, marking)}
     <h3>${bn ? '▶️ Run / test plan' : '▶️ Run / test plan'}</h3>
     <pre class="code">1. Download the ZIP and unzip it
 2. Open index.html in your browser — or run:  npx serve .
@@ -1842,13 +1878,1285 @@ $('pbBtn').addEventListener('click', async () => {
 4. Work through REQUIREMENTS.md top to bottom
 5. Test each item with TEST-PLAN.md before the demo</pre>
     <p class="hint warn">${esc(t('pbHonest'))}</p>
-    <button class="btn primary" id="pbDownload">⬇ ${bn ? 'Starter code ZIP download' : 'Download starter code ZIP'}</button>
+    <div class="row wrap">
+      <button class="btn primary" id="pbDownload">⬇ ${bn ? 'Starter code ZIP download' : 'Download starter code ZIP'}</button>
+      <button class="btn" id="pbMdBtn">⬇ ${bn ? 'Plan Markdown download' : 'Download plan (Markdown)'}</button>
+    </div>
   </div>`;
   $('pbDownload').addEventListener('click', () => SweZip.downloadZip('hackathon-starter.zip', window._pbFiles));
+  $('pbMdBtn').addEventListener('click', () =>
+    downloadText('problem-statement-plan.md', pbPlanMarkdown(title, requirements, marking, aiPlan)));
+  saveBuilderHistory(title, requirements, marking, starterFiles, text);
   status.textContent = '';
   $('pbBtn').disabled = false;
 });
 
+
+// ============================================================
+// Premium shell: router, local persistence, overview/library,
+// search + command palette, module polish. All data shown here
+// is real local data (localStorage) or live /api/config status.
+// ============================================================
+const tx = (bn, en) => (LANG === 'bn' ? bn : en);
+const HISTORY_KEY = 'swexai.history.v1';
+const ACTIVITY_KEY = 'swexai.activity.v1';
+const SETTINGS_KEY = 'swexai.settings.v1';
+const QUIZ_KEY = 'swexai.quiz.v1';
+function lsGet(key, fallback) {
+  try { const v = JSON.parse(localStorage.getItem(key)); return v == null ? fallback : v; }
+  catch (_) { return fallback; }
+}
+function lsSet(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); return true; }
+  catch (_) { toast(tx('Local storage full — purano project delete koro (My Projects)', 'Local storage is full — delete old items in My Projects'), 'error'); return false; }
+}
+const getHistory = () => lsGet(HISTORY_KEY, []);
+const getActivity = () => lsGet(ACTIVITY_KEY, []);
+const getSettings = () => lsGet(SETTINGS_KEY, {});
+function setSetting(k, v) { const s = getSettings(); s[k] = v; lsSet(SETTINGS_KEY, s); }
+function motionReduced() {
+  return getSettings().motion === 'reduce' ||
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+function logActivity(text) {
+  const items = getActivity();
+  items.unshift({ ts: Date.now(), text });
+  lsSet(ACTIVITY_KEY, items.slice(0, 100));
+  updateNavCounts();
+}
+function saveHistoryItem(item) {
+  const items = getHistory();
+  const i = items.findIndex(x => x.id === item.id);
+  if (i >= 0) items[i] = { ...items[i], ...item, ts: items[i].ts };
+  else items.unshift(item);
+  items.sort((a, b) => b.ts - a.ts);
+  lsSet(HISTORY_KEY, items.slice(0, 100));
+  updateNavCounts();
+}
+function toast(msg, type = 'info') {
+  const root = $('toastRoot'); if (!root) return;
+  const el = document.createElement('div');
+  el.className = 'toast ' + type;
+  el.innerHTML = '<span aria-hidden="true">' + (type === 'success' ? '✓' : type === 'error' ? '⚠️' : 'ℹ️') +
+    '</span><span>' + esc(msg) + '</span>';
+  root.appendChild(el);
+  setTimeout(() => { el.classList.add('leaving'); setTimeout(() => el.remove(), 280); }, 4200);
+}
+function downloadText(name, text, mime = 'text/markdown;charset=utf-8') {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: mime }));
+  a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+const fmtDate = (ts) => new Date(ts).toLocaleString(LANG === 'bn' ? 'en-GB' : undefined,
+  { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+const TYPE_META = {
+  portfolio: { icon: '🎨', label: () => tx('Portfolio', 'Portfolio'), view: 'portfolio' },
+  hackathon: { icon: '🏆', label: () => tx('Hackathon judging', 'Hackathon judging'), view: 'hackathon' },
+  analysis: { icon: '🔍', label: () => tx('Repo analysis', 'Repo analysis'), view: 'analysis' },
+  builder: { icon: '🧩', label: () => tx('Problem builder', 'Problem builder'), view: 'builder' },
+};
+
+// ---------- router ----------
+const VIEWS = {
+  home: () => tx('Home', 'Home'), overview: () => tx('Overview', 'Overview'),
+  portfolio: () => tx('Portfolio Studio', 'Portfolio Studio'),
+  hackathon: () => tx('Hackathon Center', 'Hackathon Center'),
+  analysis: () => tx('Repository Intelligence', 'Repository Intelligence'),
+  academy: () => tx('AI Engineer Academy', 'AI Engineer Academy'),
+  builder: () => tx('Problem Statement Builder', 'Problem Statement Builder'),
+  projects: () => tx('My Projects', 'My Projects'), reports: () => tx('Reports', 'Reports'),
+  integrations: () => tx('Integrations', 'Integrations'), settings: () => tx('Settings', 'Settings'),
+};
+let CURRENT_VIEW = 'overview';
+function showView(view, opts = {}) {
+  if (!VIEWS[view]) view = 'overview';
+  CURRENT_VIEW = view;
+  document.querySelectorAll('.panel').forEach(p =>
+    p.classList.toggle('active', p.id === 'panel-' + view));
+  document.querySelectorAll('[data-view]').forEach(b => {
+    const on = b.dataset.view === view;
+    b.classList.toggle('active', on);
+    if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
+  $('viewTitle').textContent = VIEWS[view]();
+  document.title = VIEWS[view]() + ' · SWE-x-AI';
+  closeMobileNav();
+  try { history.replaceState(null, '', '#' + view); } catch (_) {}
+  if (view === 'home') { renderHeroStats(); startHeroCanvas(); } else stopHeroCanvas();
+  if (view === 'overview') renderOverview();
+  if (view === 'projects') renderProjects();
+  if (view === 'reports') renderReports();
+  if (view === 'integrations') renderIntegrations();
+  if (view === 'settings') renderSettings();
+  if (view === 'academy') renderAcademyAnalytics();
+  window.scrollTo({ top: 0, behavior: motionReduced() ? 'auto' : 'smooth' });
+  if (opts.focus) { const el = $(opts.focus); if (el) setTimeout(() => el.focus(), 60); }
+}
+function closeMobileNav() {
+  $('appShell').classList.remove('nav-open');
+  $('navScrim').hidden = true;
+}
+function updateNavCounts() {
+  const el = $('navProjectCount');
+  if (el) el.textContent = getHistory().length || '';
+}
+
+// ---------- hero canvas (pauses when hidden / reduced motion) ----------
+let heroRaf = null, heroParticles = [], heroCtx = null;
+function startHeroCanvas() {
+  const canvas = $('heroCanvas');
+  if (!canvas || !canvas.getContext || motionReduced() || heroRaf) return;
+  heroCtx = canvas.getContext('2d');
+  if (!heroCtx) return;
+  const resize = () => {
+    canvas.width = canvas.offsetWidth; canvas.height = canvas.offsetHeight;
+    const n = Math.min(90, Math.floor(canvas.width / 14));
+    heroParticles = Array.from({ length: n }, () => ({
+      x: Math.random() * canvas.width, y: Math.random() * canvas.height,
+      vx: (Math.random() - .5) * .35, vy: (Math.random() - .5) * .35,
+      r: Math.random() * 1.8 + .6, hue: Math.random() < .5 ? '34,211,238' : '167,139,250',
+    }));
+  };
+  resize();
+  canvas._resize = resize;
+  window.addEventListener('resize', resize);
+  const step = () => {
+    heroRaf = requestAnimationFrame(step);
+    if (document.hidden || CURRENT_VIEW !== 'home') return;
+    const { width: w, height: h } = canvas;
+    heroCtx.clearRect(0, 0, w, h);
+    for (const p of heroParticles) {
+      p.x += p.vx; p.y += p.vy;
+      if (p.x < 0 || p.x > w) p.vx *= -1;
+      if (p.y < 0 || p.y > h) p.vy *= -1;
+      heroCtx.beginPath();
+      heroCtx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      heroCtx.fillStyle = 'rgba(' + p.hue + ',.75)';
+      heroCtx.fill();
+    }
+    for (let i = 0; i < heroParticles.length; i++) for (let j = i + 1; j < heroParticles.length; j++) {
+      const a = heroParticles[i], b = heroParticles[j];
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (d < 110) {
+        heroCtx.beginPath(); heroCtx.moveTo(a.x, a.y); heroCtx.lineTo(b.x, b.y);
+        heroCtx.strokeStyle = 'rgba(129,140,248,' + (0.16 * (1 - d / 110)) + ')';
+        heroCtx.stroke();
+      }
+    }
+  };
+  step();
+}
+function stopHeroCanvas() {
+  if (heroRaf) cancelAnimationFrame(heroRaf);
+  heroRaf = null;
+  const canvas = $('heroCanvas');
+  if (canvas && canvas._resize) window.removeEventListener('resize', canvas._resize);
+}
+function academyOverall() {
+  if (!window.ACADEMY) return { done: 0, total: 0, pct: 0 };
+  const all = window.ACADEMY.map(pathStats);
+  const total = all.reduce((s, x) => s + x.total, 0);
+  const done = all.reduce((s, x) => s + x.done, 0);
+  return { done, total, pct: total ? Math.round(done / total * 100) : 0 };
+}
+function renderHeroStats() {
+  const el = $('heroStats'); if (!el) return;
+  const h = getHistory(), ac = academyOverall();
+  const stat = (v, l) => '<div class="hero-stat"><b>' + v + '</b><small>' + l + '</small></div>';
+  el.innerHTML =
+    stat(h.filter(x => x.type === 'hackathon').length, tx('Hackathon judged', 'Hackathons judged')) +
+    stat(h.filter(x => x.type === 'analysis').length, tx('Repo analyzed', 'Repos analyzed')) +
+    stat(h.filter(x => x.type === 'portfolio').length, tx('Portfolio banano', 'Portfolios built')) +
+    stat(ac.pct + '%', tx('Academy progress', 'Academy progress'));
+}
+
+// ---------- overview (real local data only) ----------
+function emptyState(icon, title, text, view, cta) {
+  return '<div class="empty-state"><span class="empty-ico" aria-hidden="true">' + icon + '</span>' +
+    '<strong>' + esc(title) + '</strong><span>' + esc(text) + '</span><br>' +
+    '<button class="btn primary" data-goto="' + view + '">' + esc(cta) + '</button></div>';
+}
+function projectItemHtml(item, withActions) {
+  const meta = TYPE_META[item.type] || TYPE_META.analysis;
+  return '<li class="project-item"><span class="p-ico" aria-hidden="true">' + meta.icon + '</span>' +
+    '<div class="p-main"><strong>' + esc(item.title) + '</strong>' +
+    '<small>' + esc(meta.label()) + ' · ' + fmtDate(item.ts) +
+    (item.summary ? ' · ' + esc(item.summary) : '') + '</small></div>' +
+    (withActions
+      ? '<div class="p-actions"><button class="btn ghost" data-open-item="' + item.id + '">' + tx('Khulo', 'Open') + '</button>' +
+        '<button class="btn ghost" data-export-item="' + item.id + '">⬇ MD</button>' +
+        '<button class="btn ghost danger" data-delete-item="' + item.id + '">' + tx('Delete', 'Delete') + '</button></div>'
+      : '<button class="btn ghost" data-open-item="' + item.id + '">' + tx('Khulo', 'Open') + '</button>') +
+    '</li>';
+}
+function renderOverview() {
+  const root = $('overviewRoot'); if (!root) return;
+  const h = getHistory(), act = getActivity(), ac = academyOverall();
+  const count = (type) => h.filter(x => x.type === type).length;
+  const scores = [];
+  h.forEach(x => {
+    if (x.type === 'hackathon' && x.data && x.data.scores) scores.push(...x.data.scores);
+    if (x.type === 'analysis' && typeof x.score === 'number') scores.push(x.score);
+  });
+  const buckets = Array.from({ length: 10 }, (_, i) =>
+    scores.filter(s => s >= i * 10 && (i === 9 ? s <= 100 : s < (i + 1) * 10)).length);
+  const maxBucket = Math.max(1, ...buckets);
+  const statCard = (icon, value, label, view) =>
+    '<button class="stat-card" data-goto="' + view + '" style="text-align:left;font:inherit;color:var(--text);cursor:pointer">' +
+    '<span class="stat-ico" aria-hidden="true">' + icon + '</span><b>' + value + '</b><small>' + label + '</small></button>';
+  root.innerHTML =
+    '<h2 class="section-title" style="margin-top:0">' + tx('Overview — tomar workspace', 'Overview — your workspace') + '</h2>' +
+    '<div class="stat-grid">' +
+      statCard('🎨', count('portfolio'), tx('Portfolio banano', 'Portfolios built'), 'portfolio') +
+      statCard('🏆', count('hackathon'), tx('Hackathon judged', 'Hackathons judged'), 'hackathon') +
+      statCard('🔍', count('analysis'), tx('Repo analysis', 'Repo analyses'), 'analysis') +
+      statCard('🧩', count('builder'), tx('Problem plan', 'Problem plans'), 'builder') +
+      '<div class="stat-card"><span class="stat-ico" aria-hidden="true">🎓</span><b>' + ac.pct + '%</b>' +
+        '<small>' + tx('Academy progress', 'Academy progress') + ' (' + ac.done + '/' + ac.total + ')</small>' +
+        '<div class="bar"><div style="width:' + ac.pct + '%"></div></div></div>' +
+    '</div>' +
+    '<div class="card"><h3 style="margin-top:0">' + tx('Quick actions', 'Quick actions') + '</h3>' +
+      '<div class="quick-actions">' +
+        '<button class="btn primary" data-goto="portfolio">🎨 ' + tx('Notun portfolio', 'New portfolio') + '</button>' +
+        '<button class="btn" data-goto="hackathon">🏆 ' + tx('Hackathon judge koro', 'Judge a hackathon') + '</button>' +
+        '<button class="btn" data-goto="analysis">🔍 ' + tx('Repo analyze koro', 'Analyze a repo') + '</button>' +
+        '<button class="btn" data-goto="builder">🧩 ' + tx('Problem statement theke build', 'Build from a statement') + '</button>' +
+        '<button class="btn" data-goto="academy">🎓 ' + tx('Academy te shikho', 'Learn in the Academy') + '</button>' +
+      '</div></div>' +
+    '<div class="dash-grid"><div>' +
+      '<div class="card"><h3 style="margin-top:0">' + tx('Recent projects', 'Recent projects') + '</h3>' +
+        (h.length
+          ? '<ul class="project-list">' + h.slice(0, 5).map(x => projectItemHtml(x, false)).join('') + '</ul>' +
+            '<button class="btn ghost" data-goto="projects">' + tx('Sob project dekho →', 'See all projects →') + '</button>'
+          : emptyState('▦', tx('Ekhono kichu save hoy nai', 'Nothing saved yet'),
+              tx('Portfolio, judging, analysis ba problem plan banale ekhane auto-save hobe.',
+                 'Portfolios, judging runs, analyses and problem plans auto-save here.'),
+              'portfolio', tx('Prothom portfolio banao', 'Build your first portfolio'))) +
+      '</div>' +
+      '<div class="card"><h3 style="margin-top:0">' + tx('Score distribution (saved result theke)', 'Score distribution (from saved results)') + '</h3>' +
+        (scores.length
+          ? '<div class="dist-bars">' + buckets.map((n, i) =>
+              '<div class="dist-col"><b>' + (n || '') + '</b><div class="dist-bar" style="height:' +
+              Math.max(3, n / maxBucket * 78) + '%"></div><small>' + (i * 10) + '–' + (i * 10 + 9) + '</small></div>').join('') +
+            '</div><p class="hint">' + scores.length + ' ' + tx('ta saved score (hackathon team + repo readiness)', 'saved scores (hackathon teams + repo readiness)') + '</p>'
+          : '<p class="hint">' + tx('Hackathon judge ba repo analyze korle ekhane real score distribution dekhabe — kono banano data na.',
+              'Judge a hackathon or analyze a repo and the real score distribution appears here — no fabricated data.') + '</p>') +
+      '</div></div><div>' +
+      '<div class="card"><h3 style="margin-top:0">🎓 ' + tx('Academy progress', 'Academy progress') + '</h3>' +
+        (window.ACADEMY ? window.ACADEMY.map(path => {
+            const s = pathStats(path);
+            return '<div class="path-progress-row"><span class="pp-name">' + path.icon + ' ' + esc(L(path.title)) + '</span>' +
+              '<div class="bar"><div style="width:' + s.pct + '%"></div></div><strong>' + s.pct + '%</strong></div>';
+          }).join('') : '') +
+        '<button class="btn ghost" data-goto="academy">' + tx('Academy khulo →', 'Open Academy →') + '</button></div>' +
+      '<div class="card"><h3 style="margin-top:0">' + tx('Recent activity', 'Recent activity') + '</h3>' +
+        (act.length
+          ? '<ul class="activity-list">' + act.slice(0, 8).map(a =>
+              '<li><span>' + esc(a.text) + '</span><time>' + fmtDate(a.ts) + '</time></li>').join('') + '</ul>'
+          : '<p class="hint">' + tx('Ekhono activity nai. Kichu ekta banao, ekhane log hobe.', 'No activity yet. Build something and it will be logged here.') + '</p>') +
+      '</div></div></div>';
+  bindGoto(root); bindItemActions(root);
+}
+function bindGoto(root) {
+  (root || document).querySelectorAll('[data-goto]').forEach(b => {
+    if (b._gotoBound) return; b._gotoBound = true;
+    b.addEventListener('click', () => showView(b.dataset.goto));
+  });
+}
+function bindItemActions(root) {
+  (root || document).querySelectorAll('[data-open-item]').forEach(b => {
+    if (b._bound) return; b._bound = true;
+    b.addEventListener('click', () => openHistoryItem(b.dataset.openItem));
+  });
+  (root || document).querySelectorAll('[data-export-item]').forEach(b => {
+    if (b._bound) return; b._bound = true;
+    b.addEventListener('click', () => {
+      const item = getHistory().find(x => x.id === b.dataset.exportItem);
+      if (item) { downloadText(reportFileName(item), reportMarkdown(item));
+        toast(tx('Report download hocche', 'Report downloading'), 'success'); }
+    });
+  });
+  (root || document).querySelectorAll('[data-delete-item]').forEach(b => {
+    if (b._bound) return; b._bound = true;
+    b.addEventListener('click', () => {
+      if (!confirm(tx('Ei saved item ta delete korba?', 'Delete this saved item?'))) return;
+      lsSet(HISTORY_KEY, getHistory().filter(x => x.id !== b.dataset.deleteItem));
+      updateNavCounts(); renderProjects(); renderReports(); renderOverview();
+      toast(tx('Delete hoyeche', 'Deleted'), 'success');
+    });
+  });
+}
+
+// ---------- My Projects / Reports ----------
+function renderProjects() {
+  const root = $('projectsRoot'); if (!root) return;
+  const h = getHistory();
+  root.innerHTML = '<h2 class="section-title" style="margin-top:0">' + tx('My Projects', 'My Projects') + '</h2>' +
+    '<div id="projectDetail"></div>' +
+    (h.length
+      ? '<div class="card"><p class="hint">' + h.length + ' ' +
+          tx('ta saved item (browser localStorage e). Khulo, export koro, ba delete koro.',
+             'saved items (in browser localStorage). Open, export, or delete.') + '</p>' +
+          '<ul class="project-list">' + h.map(x => projectItemHtml(x, true)).join('') + '</ul></div>'
+      : emptyState('▦', tx('Ekhono kono project nai', 'No projects yet'),
+          tx('Jekono module e kaj korlei result ekhane save hobe.', 'Work in any module and results save here automatically.'),
+          'overview', tx('Overview te jao', 'Go to Overview')));
+  bindGoto(root); bindItemActions(root);
+}
+function openHistoryItem(id) {
+  const item = getHistory().find(x => x.id === id);
+  if (!item) return;
+  if (item.type === 'portfolio' && item.data && item.data.files) {
+    portfolio = { ...item.data.files };
+    PF_CURRENT_ID = item.id;
+    showView('portfolio'); renderPortfolio();
+    $('pfEditStatus').textContent = tx('Saved portfolio restore hoyeche: ', 'Restored saved portfolio: ') + item.title;
+    toast(tx('Portfolio restore hoyeche', 'Portfolio restored'), 'success');
+    return;
+  }
+  if (item.type === 'analysis' && item.data && item.data.projects && item.data.projects[0] &&
+      item.data.projects[0].url) {
+    showView('analysis');
+    $('raUrl').value = item.data.projects[0].url;
+    document.querySelector('input[name=raMode][value=single]').checked = true;
+    $('raSingleBox').classList.remove('hidden');
+    $('raFullstackBox').classList.add('hidden');
+    $('raCompareBox').classList.add('hidden');
+    $('raZipBox').classList.add('hidden');
+    $('raStatus').textContent = tx('Saved analysis: ' + item.summary + ' — fresh evidence er jonno abar Analyze chap dao.',
+      'Saved analysis: ' + item.summary + ' — press Analyze for fresh evidence.');
+    return;
+  }
+  // hackathon / builder / others: detail view inside My Projects
+  showView('projects');
+  const detail = $('projectDetail');
+  let body = '';
+  if (item.type === 'hackathon' && item.data && item.data.rankings) {
+    body = '<div class="table-scroll"><table class="leaderboard"><thead><tr><th>#</th><th>Team</th><th>Project</th><th>' +
+      tx('Score', 'Score') + '</th></tr></thead><tbody>' +
+      item.data.rankings.map(r => '<tr class="' + (r.rank <= (item.data.topN || 3) && !r.error ? 'winner' : '') + '">' +
+        '<td>' + r.rank + '</td><td><b>' + esc(r.team) + '</b></td><td>' +
+        (r.url ? '<a href="' + esc(r.url) + '" target="_blank" rel="noopener">' + esc(r.project || r.url) + '</a>' : esc(r.project || '—')) +
+        (r.error ? ' <span class="fail">' + esc(r.error) + '</span>' : '') + '</td>' +
+        '<td><b>' + (r.total == null ? '—' : r.total) + '</b>' +
+        (r.req != null ? ' <small class="hint">(req ' + r.req + ' + quality ' + r.quality + ')</small>' : '') +
+        '</td></tr>').join('') + '</tbody></table></div>' +
+      '<div class="row wrap"><button class="btn" id="detailCsv">⬇ CSV</button>' +
+      '<button class="btn ghost" data-goto="hackathon">' + tx('Hackathon Center khulo', 'Open Hackathon Center') + '</button></div>';
+  } else if (item.type === 'builder' && item.data) {
+    body = pbStructuredHtml(item.data.requirements || [], item.data.marking || []) +
+      '<div class="row wrap">' +
+      (item.data.files ? '<button class="btn primary" id="detailZip">⬇ ' + tx('Starter ZIP', 'Starter ZIP') + '</button>' : '') +
+      '<button class="btn ghost" data-goto="builder">' + tx('Problem Builder khulo', 'Open Problem Builder') + '</button></div>';
+  } else {
+    body = '<p>' + esc(item.summary || '') + '</p>';
+  }
+  detail.innerHTML = '<div class="card"><div class="card-head"><h3 style="margin:0">' +
+    (TYPE_META[item.type] || {}).icon + ' ' + esc(item.title) + '</h3>' +
+    '<button class="btn ghost" id="detailClose">✕ ' + tx('Bondho', 'Close') + '</button></div>' +
+    '<p class="hint">' + fmtDate(item.ts) + (item.summary ? ' · ' + esc(item.summary) : '') + '</p>' + body + '</div>';
+  bindGoto(detail);
+  $('detailClose').addEventListener('click', () => { detail.innerHTML = ''; });
+  const csv = $('detailCsv');
+  if (csv) csv.addEventListener('click', () =>
+    downloadText('hackathon-leaderboard.csv', rankingsCsv(item.data.rankings), 'text/csv;charset=utf-8'));
+  const zip = $('detailZip');
+  if (zip) zip.addEventListener('click', () => SweZip.downloadZip('hackathon-starter.zip', item.data.files));
+  detail.scrollIntoView({ behavior: motionReduced() ? 'auto' : 'smooth' });
+}
+function reportFileName(item) {
+  return item.type + '-' + item.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48) + '.md';
+}
+function reportMarkdown(item) {
+  const lines = ['# ' + item.title, '',
+    '- Type: ' + item.type, '- Saved: ' + new Date(item.ts).toISOString(),
+    item.summary ? '- Summary: ' + item.summary : '', ''];
+  const d = item.data || {};
+  if (item.type === 'hackathon' && d.rankings) {
+    lines.push('## Leaderboard', '', '| # | Team | Project | Score |', '|---|---|---|---|');
+    d.rankings.forEach(r => lines.push('| ' + r.rank + ' | ' + r.team + ' | ' +
+      (r.project || r.url || '') + ' | ' + (r.total == null ? 'failed: ' + (r.error || '') : r.total) + ' |'));
+    lines.push('', 'Mode: ' + (d.mode || 'general') + ' · Top ' + (d.topN || 3) +
+      (d.totalMarks ? ' · Total marks ' + d.totalMarks : ''));
+  } else if (item.type === 'analysis' && d.projects) {
+    d.projects.forEach(p => lines.push('## ' + p.name, '',
+      '- URL: ' + (p.url || '(ZIP upload)'),
+      '- Production Readiness Score: ' + p.score + '/100',
+      '- Stack: ' + (p.stack || []).join(', '),
+      '- Files: ' + p.files, ''));
+  } else if (item.type === 'builder') {
+    lines.push(pbPlanMarkdown(item.title, d.requirements || [], d.marking || [], null));
+  } else if (item.type === 'portfolio') {
+    lines.push('Portfolio for **' + (d.name || item.title) + '**' +
+      (d.role ? ' — ' + d.role : '') + '.', '',
+      '- Template: ' + (d.template || 'aurora'), '- Accent: ' + (d.color || ''),
+      '', 'Generated HTML/CSS/JS is stored in the app (My Projects → Open) and downloadable as ZIP from Portfolio Studio.');
+  }
+  lines.push('', '---', 'Generated by SWE-x-AI from real local history.');
+  return lines.join('\n');
+}
+function rankingsCsv(rankings) {
+  const cell = (v) => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+  return ['rank,team,project,url,total,requirement_marks,quality_marks,error']
+    .concat(rankings.map(r => [r.rank, r.team, r.project || '', r.url || '',
+      r.total == null ? '' : r.total, r.req == null ? '' : r.req,
+      r.quality == null ? '' : r.quality, r.error || ''].map(cell).join(',')))
+    .join('\n');
+}
+function renderReports() {
+  const root = $('reportsRoot'); if (!root) return;
+  const h = getHistory();
+  root.innerHTML = '<h2 class="section-title" style="margin-top:0">' + tx('Reports', 'Reports') + '</h2>' +
+    (h.length
+      ? '<div class="card"><p class="hint">' +
+          tx('Prottek saved result theke Markdown report download koro; hackathon er jonno CSV leaderboard o ache.',
+             'Download a Markdown report for every saved result; hackathons also export a CSV leaderboard.') + '</p>' +
+          '<ul class="project-list">' + h.map(item => {
+            const meta = TYPE_META[item.type] || TYPE_META.analysis;
+            return '<li class="project-item"><span class="p-ico" aria-hidden="true">' + meta.icon + '</span>' +
+              '<div class="p-main"><strong>' + esc(item.title) + '</strong><small>' + esc(meta.label()) +
+              ' · ' + fmtDate(item.ts) + '</small></div><div class="p-actions">' +
+              '<button class="btn ghost" data-export-item="' + item.id + '">⬇ Markdown</button>' +
+              (item.type === 'hackathon'
+                ? '<button class="btn ghost" data-csv-item="' + item.id + '">⬇ CSV</button>' : '') +
+              '</div></li>';
+          }).join('') + '</ul></div>'
+      : emptyState('▤', tx('Ekhono report nai', 'No reports yet'),
+          tx('Kichu generate/judge/analyze korlei report ekhane ashbe.', 'Generate, judge or analyze something and its report appears here.'),
+          'overview', tx('Overview te jao', 'Go to Overview')));
+  bindGoto(root); bindItemActions(root);
+  root.querySelectorAll('[data-csv-item]').forEach(b => b.addEventListener('click', () => {
+    const item = getHistory().find(x => x.id === b.dataset.csvItem);
+    if (item && item.data.rankings) {
+      downloadText('hackathon-leaderboard.csv', rankingsCsv(item.data.rankings), 'text/csv;charset=utf-8');
+      toast(tx('CSV download hocche', 'CSV downloading'), 'success');
+    }
+  }));
+}
+
+// ---------- Integrations (honest /api/config status) ----------
+function renderIntegrations() {
+  const root = $('integrationsRoot'); if (!root) return;
+  const cfg = window.__swexConfig;
+  const statusBadge = (on, onText, offText) =>
+    '<span class="badge ' + (on ? 'on' : 'off') + '">' + (on ? '● ' + onText : '○ ' + offText) + '</span>';
+  root.innerHTML = '<h2 class="section-title" style="margin-top:0">' + tx('Integrations', 'Integrations') + '</h2>' +
+    (cfg === undefined
+      ? '<div class="card"><div class="skeleton" style="height:22px;width:45%"></div>' +
+        '<div class="skeleton" style="height:16px;margin-top:12px"></div></div>'
+      : cfg === null
+        ? '<div class="card"><h3 style="margin-top:0">⚠️ ' + tx('Server config pora gelo na', 'Could not read server config') + '</h3>' +
+          '<p class="hint">' + tx('App ta ki `node server.js` diye cholche? Static file hishebe khulle /api/config kaj korbe na.',
+            'Is the app running via `node server.js`? Opening it as a static file breaks /api/config.') + '</p>' +
+          '<button class="btn" id="cfgRefresh">↻ ' + tx('Abar check koro', 'Check again') + '</button></div>'
+        : '<div class="card integration-card"><span class="p-ico" style="font-size:26px" aria-hidden="true">🤖</span>' +
+            '<div class="i-main"><h3 style="margin:0">AI provider ' +
+              statusBadge(cfg.aiConfigured, tx('Configured', 'Configured') + (cfg.aiModel ? ' · ' + cfg.aiModel : ''), tx('Not configured', 'Not configured')) + '</h3>' +
+            '<p>' + (cfg.aiConfigured
+              ? tx('AI judge, deep repo analysis, Ask-Your-Repo ar AI portfolio edit chalu ache. Key server ei thake, browser e ashe na.',
+                   'AI judging, deep repo analysis, Ask-Your-Repo and AI portfolio edits are on. The key stays on the server, never in the browser.')
+              : tx('AI charai sob module heuristic/template diye chole (label kora thake). AI chalu korte server er .env e AI_API_KEY dao.',
+                   'Every module still works with labeled heuristics/templates. Add AI_API_KEY to the server .env to enable AI.')) + '</p></div></div>' +
+          '<div class="card integration-card"><span class="p-ico" style="font-size:26px" aria-hidden="true">🐙</span>' +
+            '<div class="i-main"><h3 style="margin:0">GitHub token ' +
+              statusBadge(cfg.githubToken, tx('Configured', 'Configured'), tx('Not configured', 'Not configured')) + '</h3>' +
+            '<p>' + (cfg.githubToken
+              ? tx('Rate limit onek beshi — boro hackathon (110+ team) er jonno ready.',
+                   'Much higher rate limits — ready for large hackathons (110+ teams).')
+              : tx('Token chara GitHub rate limit kom (60 req/hour/IP). Boro event er age .env e GITHUB_TOKEN dao.',
+                   'Without a token GitHub allows ~60 req/hour/IP. Add GITHUB_TOKEN to .env before a large event.')) + '</p></div></div>' +
+          '<div class="card"><h3 style="margin-top:0">' + tx('Setup (.env)', 'Setup (.env)') + '</h3>' +
+            '<p class="hint">' + tx('Project root e `.env` file banao, tarpor server restart koro. Secret kokhono ei page e dekhano hoy na — shudhu configured kina.',
+              'Create a `.env` file in the project root, then restart the server. Secrets are never shown here — only whether they are configured.') + '</p>' +
+            '<pre class="code"># .env  (project root, server.js er pashe)\nAI_API_KEY=sk-...\nAI_BASE_URL=https://api.openai.com/v1\nAI_MODEL=gpt-4o-mini\nGITHUB_TOKEN=ghp_...</pre>' +
+            '<button class="btn" id="cfgRefresh">↻ ' + tx('Status refresh koro', 'Refresh status') + '</button></div>');
+  const btn = $('cfgRefresh');
+  if (btn) btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    try {
+      const cfg2 = await (await fetch('/api/config')).json();
+      window.__swexConfig = cfg2;
+      AI_CONFIGURED = !!cfg2.aiConfigured;
+      GH_TOKEN_CONFIGURED = !!cfg2.githubToken;
+      const badge = $('aiBadge');
+      badge.textContent = AI_CONFIGURED ? 'AI: ON (' + cfg2.aiModel + ')' : 'AI: OFF (heuristics)';
+      badge.classList.toggle('on', AI_CONFIGURED);
+      badge.classList.toggle('off', !AI_CONFIGURED);
+      toast(tx('Status refresh hoyeche', 'Status refreshed'), 'success');
+    } catch (_) {
+      window.__swexConfig = null;
+      toast(tx('Server config pora gelo na', 'Could not read server config'), 'error');
+    }
+    renderIntegrations();
+  });
+}
+
+// ---------- Settings ----------
+function renderSettings() {
+  const root = $('settingsRoot'); if (!root) return;
+  const settings = getSettings();
+  const bytes = [HISTORY_KEY, ACTIVITY_KEY, SETTINGS_KEY, QUIZ_KEY, PROGRESS_KEY]
+    .reduce((s, k) => s + (localStorage.getItem(k) || '').length, 0);
+  root.innerHTML = '<h2 class="section-title" style="margin-top:0">' + tx('Settings', 'Settings') + '</h2>' +
+    '<div class="card">' +
+    '<div class="setting-row"><div class="s-main"><strong>' + tx('Theme', 'Theme') + '</strong>' +
+      '<p>' + tx('Midnight dark ba premium light lavender.', 'Midnight dark or premium light lavender.') + '</p></div>' +
+      '<label><span class="sr-only">Theme</span><select id="setTheme">' +
+      '<option value="dark"' + (document.documentElement.dataset.theme === 'dark' ? ' selected' : '') + '>🌙 Dark</option>' +
+      '<option value="light"' + (document.documentElement.dataset.theme === 'light' ? ' selected' : '') + '>☀️ Light</option></select></label></div>' +
+    '<div class="setting-row"><div class="s-main"><strong>' + tx('Language / Bhasha', 'Language') + '</strong>' +
+      '<p>' + tx('Interface + analysis er bhasha (Bangla⇄English).', 'Interface + analysis language (Bangla⇄English).') + '</p></div>' +
+      '<label><span class="sr-only">Language</span><select id="setLang">' +
+      '<option value="bn"' + (LANG === 'bn' ? ' selected' : '') + '>বাংলা (Roman Bangla)</option>' +
+      '<option value="en"' + (LANG === 'en' ? ' selected' : '') + '>English</option></select></label></div>' +
+    '<div class="setting-row"><div class="s-main"><strong>' + tx('Motion', 'Motion') + '</strong>' +
+      '<p>' + tx('Animation komate chaile Reduce select koro (system prefers-reduced-motion o respect kore).',
+        'Choose Reduce to minimize animation (system prefers-reduced-motion is also respected).') + '</p></div>' +
+      '<label><span class="sr-only">Motion</span><select id="setMotion">' +
+      '<option value="auto"' + (settings.motion !== 'reduce' ? ' selected' : '') + '>' + tx('Auto (system)', 'Auto (system)') + '</option>' +
+      '<option value="reduce"' + (settings.motion === 'reduce' ? ' selected' : '') + '>' + tx('Reduce', 'Reduce') + '</option></select></label></div>' +
+    '<div class="setting-row"><div class="s-main"><strong>' + tx('Sidebar', 'Sidebar') + '</strong>' +
+      '<p>' + tx('Collapse state mone rakha hoy.', 'Collapsed state is remembered.') + '</p></div>' +
+      '<button class="btn ghost" id="setSidebar">' + ($('appShell').classList.contains('collapsed')
+        ? tx('Expand koro', 'Expand') : tx('Collapse koro', 'Collapse')) + '</button></div>' +
+    '</div>' +
+    '<div class="card"><h3 style="margin-top:0">' + tx('Local data', 'Local data') + '</h3>' +
+      '<p class="hint">' + tx('History, activity, quiz score ar academy progress — sob browser localStorage e (~' +
+        Math.max(1, Math.round(bytes / 1024)) + ' KB). Server e kichu save hoy na.',
+        'History, activity, quiz scores and academy progress — all in browser localStorage (~' +
+        Math.max(1, Math.round(bytes / 1024)) + ' KB). Nothing is stored on the server.') + '</p>' +
+      '<div class="row wrap" style="margin-top:6px">' +
+        '<button class="btn" id="exportData">⬇ ' + tx('Sob data JSON export', 'Export all data (JSON)') + '</button>' +
+        '<button class="btn danger" id="clearData">🗑 ' + tx('Local data clear koro', 'Clear local data') + '</button>' +
+      '</div></div>';
+  $('setTheme').addEventListener('change', (e) => setTheme(e.target.value));
+  $('setLang').addEventListener('change', (e) => {
+    LANG = e.target.value; applyLang(); renderAcademy(); hkSyncMode();
+  });
+  $('setMotion').addEventListener('change', (e) => {
+    setSetting('motion', e.target.value);
+    document.documentElement.dataset.motion = e.target.value;
+    if (motionReduced()) stopHeroCanvas();
+    toast(tx('Motion setting save hoyeche', 'Motion setting saved'), 'success');
+  });
+  $('setSidebar').addEventListener('click', () => { toggleSidebar(); renderSettings(); });
+  $('exportData').addEventListener('click', () => {
+    downloadText('swe-x-ai-local-data.json', JSON.stringify({
+      exportedAt: new Date().toISOString(), app: 'SWE-x-AI',
+      history: getHistory(), activity: getActivity(), quiz: lsGet(QUIZ_KEY, {}),
+      academyProgress: getProgress(), settings: getSettings(),
+      lang: LANG, theme: document.documentElement.dataset.theme,
+    }, null, 2), 'application/json;charset=utf-8');
+    toast(tx('Data export download hocche', 'Data export downloading'), 'success');
+  });
+  $('clearData').addEventListener('click', () => {
+    if (!confirm(tx('History, activity, quiz score ar academy progress — sob local data delete hobe. Sure?',
+      'History, activity, quiz scores and academy progress will all be deleted. Sure?'))) return;
+    [HISTORY_KEY, ACTIVITY_KEY, QUIZ_KEY, PROGRESS_KEY].forEach(k => localStorage.removeItem(k));
+    updateNavCounts(); renderAcademy(); renderSettings(); renderHeroStats();
+    logActivity(tx('Local data clear korecho', 'Cleared local data'));
+    toast(tx('Local data clear hoyeche', 'Local data cleared'), 'success');
+  });
+}
+function toggleSidebar() {
+  const shell = $('appShell');
+  shell.classList.toggle('collapsed');
+  setSetting('sidebarCollapsed', shell.classList.contains('collapsed'));
+}
+
+// ---------- Portfolio Studio polish: templates + persistence ----------
+let PF_CURRENT_ID = null;
+function pfTemplateCss(template, color) {
+  if (template === 'minimal') return `:root{--accent:${color};--bg:#faf9f7;--surface:#ffffff;--text:#1a1a1e;--muted:#6b6b76}
+body.light{--bg:#121218;--surface:#1c1c24;--text:#f2f2f5;--muted:#a1a1b0}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;font-family:Georgia,"Times New Roman",serif;background:var(--bg);color:var(--text);line-height:1.75}
+.nav{position:sticky;top:0;display:flex;gap:24px;align-items:center;padding:18px 7vw;background:var(--bg);border-bottom:1px solid rgba(128,128,140,.25)}
+.nav .brand{font-weight:700;font-size:19px;color:var(--text);text-decoration:none;margin-right:auto;letter-spacing:.02em}
+.nav nav a{color:var(--muted);text-decoration:none;margin:0 12px;font-family:system-ui,sans-serif;font-size:14px}
+.nav nav a:hover{color:var(--accent)}
+#themeBtn{background:none;border:1px solid var(--muted);border-radius:999px;cursor:pointer;padding:4px 10px}
+section{padding:72px 7vw;max-width:880px;margin:0 auto}
+.hero{text-align:left;padding-top:110px}
+.hero h1{font-size:clamp(38px,6vw,64px);margin:0;font-weight:500;letter-spacing:-.02em}.accent{color:var(--accent)}
+.role{font-size:19px;color:var(--muted);font-style:italic}.about{max-width:620px}
+h2{font-weight:500;border-bottom:2px solid var(--accent);display:inline-block;padding-bottom:4px}
+.btn{display:inline-block;background:var(--text);color:var(--bg);padding:12px 26px;border-radius:4px;text-decoration:none;font-family:system-ui,sans-serif;font-weight:600;margin:6px 6px 6px 0}
+.btn.ghost{background:transparent;border:1px solid var(--text);color:var(--text)}
+.tags span{display:inline-block;border:1px solid var(--muted);border-radius:4px;padding:4px 13px;margin:4px;font-size:14px;font-family:system-ui,sans-serif}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:0}
+.card{border-top:1px solid rgba(128,128,140,.3);padding:24px 18px 24px 0}
+.card a{color:var(--accent);font-weight:700;text-decoration:none}
+footer{text-align:center;color:var(--muted);padding:32px;font-size:14px}`;
+  if (template === 'terminal') return `:root{--accent:${color};--bg:#04120a;--surface:#071b10;--text:#d7ffe2;--muted:#7fb98f}
+body.light{--bg:#f2fff5;--surface:#ffffff;--text:#0a2413;--muted:#4a7a58}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;font-family:ui-monospace,"Cascadia Code",Consolas,monospace;background:var(--bg);color:var(--text);line-height:1.7}
+.nav{position:sticky;top:0;display:flex;gap:20px;align-items:center;padding:14px 6vw;background:var(--surface);border-bottom:1px solid var(--accent)}
+.nav .brand{font-weight:800;color:var(--accent);text-decoration:none;margin-right:auto}
+.nav .brand::before{content:"~/ "}
+.nav nav a{color:var(--muted);text-decoration:none;margin:0 10px}.nav nav a:hover{color:var(--accent)}
+#themeBtn{background:none;border:1px solid var(--accent);color:var(--accent);border-radius:6px;cursor:pointer;padding:4px 10px}
+section{padding:60px 6vw;max-width:1020px;margin:0 auto}
+.hero{padding-top:92px}
+.hero h1{font-size:clamp(30px,5.4vw,52px);margin:0}.hero h1::before{content:"> ";color:var(--accent)}
+.accent{color:var(--accent)}
+.role{color:var(--muted)}.role::before{content:"// "}
+h2::before{content:"## ";color:var(--accent)}
+.btn{display:inline-block;background:var(--accent);color:#04120a;padding:11px 22px;border-radius:6px;text-decoration:none;font-weight:800;margin:6px 6px 6px 0}
+.btn.ghost{background:transparent;border:1px solid var(--accent);color:var(--accent)}
+.tags span{display:inline-block;border:1px dashed var(--accent);color:var(--accent);border-radius:6px;padding:4px 12px;margin:4px;font-size:13.5px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:16px}
+.card{background:var(--surface);border:1px solid rgba(127,185,143,.35);border-radius:10px;padding:20px}
+.card a{color:var(--accent);font-weight:700;text-decoration:none}
+footer{text-align:center;color:var(--muted);padding:28px}`;
+  return null; // aurora = generated default
+}
+function pfApplyTemplate(d) {
+  const color = /^#[0-9a-f]{6}$/i.test(d.color || '') ? d.color : '#7c5cff';
+  const css = pfTemplateCss(d.template || 'aurora', color);
+  if (css) portfolio.css = css;
+  portfolio._meta = { name: d.name, role: d.role || '', template: d.template || 'aurora', color };
+}
+function savePortfolioHistory(d) {
+  PF_CURRENT_ID = 'pf-' + Date.now();
+  const files = { html: portfolio.html, css: portfolio.css, js: portfolio.js };
+  const size = JSON.stringify(files).length;
+  saveHistoryItem({
+    id: PF_CURRENT_ID, type: 'portfolio', ts: Date.now(),
+    title: (d.name || 'Portfolio') + ' — ' + tx('Portfolio', 'Portfolio'),
+    summary: (d.role || '') + ' · ' + (d.template || 'aurora') + ' template',
+    data: { name: d.name, role: d.role || '', template: d.template || 'aurora',
+            color: d.color || '#7c5cff', files: size < 180000 ? files : null },
+  });
+  logActivity(tx('Portfolio baniyecho: ', 'Built a portfolio: ') + (d.name || ''));
+  toast(tx('Portfolio ready + My Projects e save hoyeche', 'Portfolio ready + saved to My Projects'), 'success');
+}
+function updatePortfolioHistory() {
+  if (!PF_CURRENT_ID || !portfolio) return;
+  const item = getHistory().find(x => x.id === PF_CURRENT_ID);
+  if (!item) return;
+  const files = { html: portfolio.html, css: portfolio.css, js: portfolio.js };
+  if (JSON.stringify(files).length < 180000) item.data.files = files;
+  saveHistoryItem(item);
+}
+
+// ---------- Hackathon: export bar + persistence ----------
+function hkSortedResults() {
+  const { ctx, results } = HK_LAST_RUN;
+  return [...results].filter(Boolean).sort((a, b) => ctx.mode === 'statement'
+    ? (b.scored ? b.scored.total : -1) - (a.scored ? a.scored.total : -1)
+    : b.total - a.total);
+}
+function hkRankings() {
+  const { ctx } = HK_LAST_RUN;
+  return hkSortedResults().map((r, i) => ({
+    rank: i + 1, team: r.team, project: r.project ? r.project.name : '',
+    url: r.project ? r.project.url : (r.url || ''),
+    total: r.error ? null : (ctx.mode === 'statement' ? (r.scored ? r.scored.total : null) : r.total),
+    req: r.scored ? r.scored.reqEarned : null,
+    quality: r.scored ? r.scored.qualityEarned : null,
+    error: r.error || '',
+  }));
+}
+function hkInjectExportBar() {
+  if (!HK_LAST_RUN || $('hkExportBar')) return;
+  const card = $('hkResults').querySelector('.card');
+  if (!card) return;
+  const bar = document.createElement('div');
+  bar.className = 'row wrap'; bar.id = 'hkExportBar'; bar.style.marginTop = '0';
+  bar.innerHTML = '<button class="btn" id="hkCsvBtn">⬇ ' + tx('Leaderboard CSV', 'Leaderboard CSV') + '</button>' +
+    '<button class="btn ghost" id="hkMdBtn">⬇ ' + tx('Report Markdown', 'Report (Markdown)') + '</button>';
+  card.insertBefore(bar, card.children[1] || null);
+  $('hkCsvBtn').addEventListener('click', () => {
+    downloadText('hackathon-leaderboard.csv', rankingsCsv(hkRankings()), 'text/csv;charset=utf-8');
+    toast(tx('CSV download hocche', 'CSV downloading'), 'success');
+  });
+  $('hkMdBtn').addEventListener('click', () => {
+    const item = getHistory().find(x => x.id === HK_LAST_RUN.ctx.runId);
+    if (item) downloadText(reportFileName(item), reportMarkdown(item));
+    toast(tx('Report download hocche', 'Report downloading'), 'success');
+  });
+}
+function saveHackathonHistory() {
+  if (!HK_LAST_RUN) return;
+  const { ctx } = HK_LAST_RUN;
+  const rankings = hkRankings();
+  const ok = rankings.filter(r => r.total != null);
+  const winner = ok[0];
+  const scale = ctx.mode === 'statement' ? ctx.totalMarks : 100;
+  saveHistoryItem({
+    id: ctx.runId, type: 'hackathon', ts: Date.now(),
+    title: tx('Hackathon judging', 'Hackathon judging') + ' — ' + ctx.allTeams.length + ' ' + tx('team', 'teams'),
+    summary: (ctx.mode === 'statement' ? tx('Problem statement mode', 'Problem-statement mode')
+             : tx('General 10-test mode', 'General 10-test mode')) +
+             (winner ? ' · 🏆 ' + winner.team + ' (' + winner.total + '/' + scale + ')' : ''),
+    score: winner ? Math.round(winner.total / scale * 100) : null,
+    data: { mode: ctx.mode, topN: ctx.topN, totalMarks: ctx.totalMarks, rankings,
+            scores: ok.map(r => Math.round(r.total / scale * 100)) },
+  });
+  logActivity(tx('Hackathon judge korecho: ', 'Judged a hackathon: ') + ok.length + '/' +
+    ctx.allTeams.length + tx(' team', ' teams') + (winner ? ' · 🏆 ' + winner.team : ''));
+  toast(tx('Judging shesh + save hoyeche', 'Judging finished + saved'), ok.length ? 'success' : 'error');
+}
+
+// ---------- Repo Intelligence polish ----------
+const RA_REGISTRY = [];
+function raRegister(p) { RA_REGISTRY.push(p); return RA_REGISTRY.length - 1; }
+function archLayers(p) {
+  const f = p.files, readme = (p.readme || '').toLowerCase();
+  const pick = (re, n = 2) => f.filter(x => re.test(x)).slice(0, n);
+  const layers = [];
+  const ui = pick(/(^|\/)(components|pages|views)\/|\.(jsx|tsx|vue)$|(^|\/)index\.html$/i);
+  const api = pick(/(^|\/)(routes|controllers|api)\/|(^|\/)(server|app|main|manage)\.(js|ts|py)$/i);
+  const db = pick(/prisma\/|migrations\/|models\/|schema\.sql$|mongoose|sequelize|typeorm/i);
+  const extNames = ['openai', 'stripe', 'firebase', 'supabase', 'twilio', 'cloudinary', 'socket.io', 'redis']
+    .filter(n => f.some(x => x.toLowerCase().includes(n)) || readme.includes(n));
+  const infra = pick(/(^|\/)Dockerfile|docker-compose\.ya?ml$|\.github\/workflows\//);
+  if (ui.length) layers.push({ title: 'Frontend / UI', sub: ui.join(' · ') });
+  if (api.length) layers.push({ title: 'API / Server', sub: api.join(' · ') });
+  if (!ui.length && !api.length) {
+    const entries = entryPoints(p);
+    layers.push({ title: tx('Application', 'Application'),
+      sub: entries.length ? entries.slice(0, 2).join(' · ') : p.files.length + ' files' });
+  }
+  if (db.length) layers.push({ title: 'Database / Models', sub: db.join(' · ') });
+  if (extNames.length) layers.push({ title: tx('External services', 'External services'), sub: extNames.join(' · ') });
+  if (infra.length) layers.push({ title: 'Docker / CI', sub: infra.join(' · ') });
+  return layers;
+}
+function archDiagramHtml(p) {
+  const layers = [{ title: tx('User', 'User'), sub: tx('browser / client', 'browser / client') },
+    ...archLayers(p)];
+  const bw = 196, bh = 64, gap = 46, pad = 12;
+  const w = pad * 2 + layers.length * bw + (layers.length - 1) * gap;
+  const h = bh + pad * 2 + 8;
+  const trunc = (s, n) => s.length > n ? s.slice(0, n - 1) + '…' : s;
+  let svg = '<div class="arch-diagram"><svg viewBox="0 0 ' + w + ' ' + h +
+    '" role="img" aria-label="Architecture diagram">';
+  layers.forEach((layer, i) => {
+    const x = pad + i * (bw + gap), y = pad;
+    if (i > 0) {
+      const x1 = x - gap, x2 = x, ym = y + bh / 2;
+      svg += '<path class="arch-edge" d="M' + x1 + ' ' + ym + ' L' + (x2 - 7) + ' ' + ym + '"/>' +
+        '<path class="arch-edge" d="M' + (x2 - 12) + ' ' + (ym - 4) + ' L' + (x2 - 4) + ' ' + ym +
+        ' L' + (x2 - 12) + ' ' + (ym + 4) + '"/>';
+    }
+    svg += '<g class="arch-node"><rect x="' + x + '" y="' + y + '" width="' + bw + '" height="' + bh + '" rx="13"/>' +
+      '<text x="' + (x + bw / 2) + '" y="' + (y + 27) + '" text-anchor="middle">' + esc(trunc(layer.title, 26)) + '</text>' +
+      '<text class="arch-sub" x="' + (x + bw / 2) + '" y="' + (y + 47) + '" text-anchor="middle">' +
+      esc(trunc(layer.sub, 34)) + '</text></g>';
+  });
+  return svg + '</svg></div><p class="hint">' +
+    tx('Shudhu detected evidence theke node banano — ja pawa jay nai ta dekhano hoy nai.',
+       'Nodes come only from detected evidence — nothing undetected is drawn.') + '</p>';
+}
+const SECRET_PATTERNS = [
+  { label: 'AWS access key', re: /AKIA[0-9A-Z]{16}/, level: 'confirmed' },
+  { label: 'GitHub token', re: /gh[pousr]_[A-Za-z0-9_]{20,}/, level: 'confirmed' },
+  { label: 'OpenAI-style API key', re: /sk-[A-Za-z0-9_-]{20,}/, level: 'confirmed' },
+  { label: 'Private key block', re: /-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----/, level: 'confirmed' },
+  { label: 'Hardcoded secret assignment', level: 'potential',
+    re: /(api[_-]?key|secret|password|passwd|auth[_-]?token)\s*[:=]\s*['"](?!your[-_]|xxx|example|<|\.\.\.)[^'"]{8,}['"]/i },
+];
+function securityFindings(p, extraFiles = []) {
+  const findings = [];
+  const f = p.files;
+  const envFiles = f.filter(x => /(^|\/)\.env(\.[^/]+)?$/.test(x) &&
+    !/\.(example|sample|template|dist)$/.test(x));
+  if (envFiles.length) findings.push({ level: 'confirmed',
+    title: tx('.env file repo te committed', '.env file committed to the repo'),
+    detail: envFiles.join(', ') + ' — ' + tx(
+      'secret thakle ekhoni rotate kore .gitignore e .env dao. (Value dekhano hocche na.)',
+      'if it holds secrets, rotate them now and gitignore .env. (Values are never shown.)') });
+  const keyFiles = f.filter(x => /(^|\/)(id_rsa|id_ed25519)(\.pub)?$|\.(pem|key|p12|pfx)$/i.test(x) &&
+    !/\.pub$/.test(x));
+  if (keyFiles.length) findings.push({ level: 'confirmed',
+    title: tx('Private key file repo te ache', 'Private key file present in repo'),
+    detail: keyFiles.join(', ') + ' — ' + tx('key rotate kore repo theke soraw.', 'rotate the key and remove it from the repo.') });
+  const credFiles = f.filter(x => /(^|\/)(credentials\.json|service-account[^/]*\.json)$/i.test(x));
+  if (credFiles.length) findings.push({ level: 'potential',
+    title: tx('Credentials file pawa geche', 'Credentials file found'),
+    detail: credFiles.join(', ') + ' — ' + tx(
+      'vitore real secret ache kina check koro (ekhane value pora/dekhano hoy nai).',
+      'check whether it holds real secrets (values were not read or shown here).') });
+  const sources = [{ path: 'README', content: p.readme || '' },
+    ...(p.keyFiles || []), ...extraFiles];
+  for (const src of sources) {
+    if (!src.content) continue;
+    for (const pat of SECRET_PATTERNS) {
+      if (pat.re.test(src.content)) findings.push({ level: pat.level,
+        title: pat.label + ' — ' + src.path,
+        detail: tx('Pattern match koreche; ashol value redact kora (dekhano hoy nai). Real hole rotate koro.',
+                   'Pattern matched; the actual value is redacted (never shown). Rotate it if real.') });
+    }
+  }
+  if (!has(f, /(^|\/)\.gitignore$/)) findings.push({ level: 'potential',
+    title: tx('.gitignore nai', 'No .gitignore'),
+    detail: tx('.env / node_modules accidentally commit howar risk thake.', '.env / node_modules can be committed by accident.') });
+  if (!findings.length) findings.push({ level: 'ok',
+    title: tx('Scan kora evidence e secret pattern pawa jay nai', 'No secret patterns in scanned evidence'),
+    detail: tx('File path + README' + (extraFiles.length ? ' + key config file' : '') +
+      ' scan kora hoyeche. Puro code scan na — tai eta guarantee na.',
+      'Scanned file paths + README' + (extraFiles.length ? ' + key config files' : '') +
+      '. This is not a full code scan — not a guarantee.') });
+  return findings;
+}
+function securityHtml(p, extraFiles = []) {
+  const icon = { confirmed: '🔴', potential: '🟡', ok: '🟢' };
+  const label = { confirmed: tx('Confirmed', 'Confirmed'), potential: tx('Potential', 'Potential'), ok: tx('OK', 'OK') };
+  return '<ul class="security-list">' + securityFindings(p, extraFiles).map(x =>
+    '<li class="security-item ' + x.level + '"><span aria-hidden="true">' + icon[x.level] + '</span>' +
+    '<div><strong>' + esc(x.title) + '</strong> <span class="tag">' + label[x.level] + '</span>' +
+    '<p>' + esc(x.detail) + '</p></div></li>').join('') + '</ul>';
+}
+function askRepoHtml(idx) {
+  if (!AI_CONFIGURED) return '<div class="ask-repo"><strong>💬 ' + tx('Ask Your Repo', 'Ask Your Repo') + '</strong>' +
+    '<p class="hint">' + tx('AI configure kora nai bole ei feature bondho — banano answer deya hobe na. ',
+      'Disabled because AI is not configured — no fabricated answers. ') +
+    '<button class="btn ghost" data-goto="integrations">' + tx('Setup dekho', 'See setup') + '</button></p>' +
+    '<div class="row"><input disabled placeholder="' + tx('AI key lagbe…', 'Needs an AI key…') +
+    '" aria-label="Ask your repo (disabled)"><button class="btn" disabled>' + tx('Ask', 'Ask') + '</button></div></div>';
+  return '<div class="ask-repo"><strong>💬 ' + tx('Ask Your Repo', 'Ask Your Repo') + '</strong>' +
+    '<p class="hint">' + tx('Answer shudhu fetched evidence (file list + README + key file) theke, file citation shoho.',
+      'Answers come only from fetched evidence (file list + README + key files), with file citations.') + '</p>' +
+    '<div class="row"><label class="grow" style="margin:0"><span class="sr-only">Question</span>' +
+    '<input class="ask-input" data-ra-idx="' + idx + '" placeholder="' +
+    tx('jemon: auth kivabe kaj kore?', 'e.g. how does auth work?') + '"></label>' +
+    '<button class="btn primary ask-btn" data-ra-idx="' + idx + '">' + tx('Ask', 'Ask') + '</button></div>' +
+    '<div class="ask-answer hidden" data-ra-idx="' + idx + '" aria-live="polite"></div></div>';
+}
+async function raFetchSecurityFiles(p) {
+  if (!p.owner || !p.repo) return [];
+  const wanted = p.files.filter(f =>
+    /(^|\/)(\.gitignore|docker-compose\.ya?ml|\.env\.example|package\.json|config\.(js|ts|json))$/.test(f)).slice(0, 5);
+  const out = [];
+  for (const path of wanted) {
+    try {
+      const data = await gh('/repos/' + p.owner + '/' + p.repo + '/contents/' +
+        path.split('/').map(encodeURIComponent).join('/') + '?ref=' + encodeURIComponent(p.branch || 'main'));
+      if (!data.content) continue;
+      const binary = atob(data.content.replace(/\n/g, ''));
+      out.push({ path, content: new TextDecoder()
+        .decode(Uint8Array.from(binary, c => c.charCodeAt(0))).slice(0, 6000) });
+    } catch (_) { /* security deepening is best-effort; path scan already shown */ }
+  }
+  return out;
+}
+function raAfterRender(projects, mode) {
+  bindGoto($('raResults'));
+  document.querySelectorAll('.ask-btn').forEach(btn => {
+    if (btn._bound) return; btn._bound = true;
+    btn.addEventListener('click', async () => {
+      const idx = btn.dataset.raIdx;
+      const p = RA_REGISTRY[idx];
+      const input = document.querySelector('.ask-input[data-ra-idx="' + idx + '"]');
+      const answer = document.querySelector('.ask-answer[data-ra-idx="' + idx + '"]');
+      const q = input.value.trim();
+      if (!p || !q) return;
+      btn.disabled = true;
+      answer.classList.remove('hidden');
+      answer.innerHTML = '<span class="spinner"></span>' + tx('Evidence pore answer dicche…', 'Reading evidence…');
+      const keyFiles = p.keyFiles && p.keyFiles.length ? p.keyFiles : await raFetchSecurityFiles(p);
+      const reply = await askAI(
+        'Answer questions about a repository ONLY from the evidence given. Cite file paths in [brackets] for every claim. ' +
+        'If the evidence does not contain the answer, say so plainly. Answer in ' +
+        (LANG === 'bn' ? 'Roman Bangla (Banglish)' : 'English') + '.',
+        'Question: ' + q + '\nProject: ' + p.name + '\nDescription: ' + (p.description || '') +
+        '\nFiles (' + p.files.length + '): ' + p.files.slice(0, 220).join(', ') +
+        '\nREADME excerpt: ' + (p.readme || '').slice(0, 3500) +
+        '\nKey files:\n' + keyFiles.map(f => '--- ' + f.path + ' ---\n' + f.content.slice(0, 1500)).join('\n').slice(0, 6000));
+      answer.textContent = reply || tx(
+        'AI answer pawa gelo na (provider error/timeout). Evidence theke baniye bola hobe na — abar try koro.',
+        'No AI answer (provider error/timeout). Nothing will be invented — try again.');
+      btn.disabled = false;
+    });
+  });
+  // Deepen security scan with key config contents (GitHub only, best-effort).
+  projects.forEach(async ({ p }) => {
+    if (p.source !== 'github') return;
+    const extra = await raFetchSecurityFiles(p);
+    if (!extra.length) return;
+    p.keyFiles = extra;
+    document.querySelectorAll('.security-slot').forEach(slot => {
+      if (RA_REGISTRY[slot.dataset.raIdx] === p) slot.innerHTML = securityHtml(p, extra);
+    });
+  });
+  const real = projects.filter(x => x.p.source !== 'fullstack');
+  const first = real[0] && real[0].p;
+  if (!first) return;
+  const score = readinessScore(productionChecks(first));
+  saveHistoryItem({
+    id: 'ra-' + Date.now(), type: 'analysis', ts: Date.now(),
+    title: real.map(x => x.p.name).join(' vs '),
+    summary: mode + ' · ' + tx('readiness', 'readiness') + ' ' + score + '/100 · ' +
+      detectStack(first).slice(0, 3).join(', '),
+    score,
+    data: { mode, projects: real.map(x => ({
+      name: x.p.name, url: x.p.url || '', files: x.p.files.length,
+      stack: detectStack(x.p), score: readinessScore(productionChecks(x.p)),
+    })) },
+  });
+  logActivity(tx('Repo analyze korecho: ', 'Analyzed repo: ') + real.map(x => x.p.name).join(', '));
+  toast(tx('Analysis shesh + save hoyeche', 'Analysis finished + saved'), 'success');
+}
+function compareSummaryHtml(a, b) {
+  const bn = LANG === 'bn';
+  const check = (p, key) => productionChecks(p).find(c => c.key === key).pass;
+  const rows = [
+    [tx('Production readiness', 'Production readiness'),
+      readinessScore(productionChecks(a)) + '/100', readinessScore(productionChecks(b)) + '/100',
+      readinessScore(productionChecks(a)) - readinessScore(productionChecks(b))],
+    [tx('File songkhya', 'Files'), a.files.length, b.files.length, a.files.length - b.files.length],
+    ['Stack', detectStack(a).join(', ') || '—', detectStack(b).join(', ') || '—', 0],
+    ['⭐ Stars', a.stars || 0, b.stars || 0, (a.stars || 0) - (b.stars || 0)],
+    ['README', check(a, 'readme') ? '✓' : '✗', check(b, 'readme') ? '✓' : '✗', 0],
+    ['Tests', check(a, 'tests') ? '✓' : '✗', check(b, 'tests') ? '✓' : '✗', 0],
+    ['CI/CD', check(a, 'ci') ? '✓' : '✗', check(b, 'ci') ? '✓' : '✗', 0],
+    ['Docker', check(a, 'docker') ? '✓' : '✗', check(b, 'docker') ? '✓' : '✗', 0],
+  ];
+  const cell = (v, win) => '<td>' + (win ? '<strong class="pass">' + esc(v) + ' ▲</strong>' : esc(v)) + '</td>';
+  return '<div class="card"><h2>⚖️ ' + (bn ? 'Side-by-side comparison' : 'Side-by-side comparison') + '</h2>' +
+    '<div class="table-scroll"><table><thead><tr><th>' + tx('Metric', 'Metric') + '</th><th>A · ' +
+    esc(a.name) + '</th><th>B · ' + esc(b.name) + '</th></tr></thead><tbody>' +
+    rows.map(r => '<tr><td><b>' + esc(r[0]) + '</b></td>' + cell(r[1], r[3] > 0) + cell(r[2], r[3] < 0) + '</tr>').join('') +
+    '</tbody></table></div><p class="hint">' +
+    tx('▲ = ei metric e agay. Niche dui repo er full analysis ache.',
+       '▲ = ahead on that metric. Full analysis of both repos follows.') + '</p></div>';
+}
+
+// ---------- Academy analytics + quiz ----------
+function renderAcademyAnalytics() {
+  const root = $('academyAnalytics');
+  if (!root || !window.ACADEMY) return;
+  const quiz = lsGet(QUIZ_KEY, {});
+  root.innerHTML = '<div class="kv">' + window.ACADEMY.map(path => {
+    const s = pathStats(path);
+    const q = quiz[path.id];
+    return '<div><small>' + path.icon + ' ' + esc(L(path.title)) + '</small>' +
+      '<b>' + s.pct + '%</b><div class="bar"><div style="width:' + s.pct + '%"></div></div>' +
+      '<small>' + s.done + '/' + s.total + ' ' + tx('step', 'steps') +
+      (q ? ' · 🧪 quiz ' + q.score + '/' + q.total : ' · 🧪 quiz ' + tx('baki', 'not taken')) + '</small></div>';
+  }).join('') + '</div>';
+}
+function quizHtml(path) {
+  const questions = (window.ACADEMY_QUIZ || {})[path.id];
+  if (!questions || !questions.length) return '';
+  const saved = lsGet(QUIZ_KEY, {})[path.id];
+  return '<div class="quiz" id="quiz-' + path.id + '"><h3 style="margin-top:0">🧪 ' +
+    tx('Quiz — nijeke test koro', 'Quiz — test yourself') + ' (' + questions.length + ' ' +
+    tx('question', 'questions') + ')</h3>' +
+    (saved ? '<p class="hint">' + tx('Last score: ', 'Last score: ') + '<strong>' + saved.score + '/' +
+      saved.total + '</strong> · ' + fmtDate(saved.ts) + '</p>' : '') +
+    questions.map((q, qi) => '<div class="quiz-q" data-qi="' + qi + '"><strong>' + (qi + 1) + '. ' +
+      esc(L(q.q)) + '</strong>' +
+      q.options.map((opt, oi) => '<label class="quiz-opt"><input type="radio" name="quiz-' + path.id + '-' + qi +
+        '" value="' + oi + '"><span>' + esc(L(opt)) + '</span></label>').join('') +
+      '<div class="quiz-why hidden"></div></div>').join('') +
+    '<div class="row wrap"><button class="btn primary" id="quizCheck-' + path.id + '">' +
+    tx('Answer check koro', 'Check answers') + '</button>' +
+    '<strong id="quizResult-' + path.id + '" aria-live="polite"></strong></div></div>';
+}
+function bindQuiz(path) {
+  const btn = $('quizCheck-' + path.id);
+  if (!btn) return;
+  const questions = (window.ACADEMY_QUIZ || {})[path.id] || [];
+  btn.addEventListener('click', () => {
+    let score = 0, answered = 0;
+    questions.forEach((q, qi) => {
+      const wrap = document.querySelector('#quiz-' + path.id + ' .quiz-q[data-qi="' + qi + '"]');
+      const picked = wrap.querySelector('input[type=radio]:checked');
+      wrap.querySelectorAll('.quiz-opt').forEach((opt, oi) => {
+        opt.classList.toggle('correct', oi === q.answer);
+        opt.classList.toggle('wrong', !!picked && Number(picked.value) === oi && oi !== q.answer);
+      });
+      const why = wrap.querySelector('.quiz-why');
+      why.classList.remove('hidden');
+      why.textContent = (picked && Number(picked.value) === q.answer ? '✓ ' : '✗ ') + L(q.why);
+      if (picked) { answered++; if (Number(picked.value) === q.answer) score++; }
+    });
+    if (answered < questions.length) {
+      $('quizResult-' + path.id).textContent = tx(
+        'Sob question er answer dao (' + answered + '/' + questions.length + ' hoyeche)',
+        'Answer every question (' + answered + '/' + questions.length + ' done)');
+      return;
+    }
+    const all = lsGet(QUIZ_KEY, {});
+    all[path.id] = { score, total: questions.length, ts: Date.now() };
+    lsSet(QUIZ_KEY, all);
+    $('quizResult-' + path.id).textContent = tx('Score: ', 'Score: ') + score + '/' + questions.length;
+    logActivity(tx('Quiz diyecho: ', 'Took a quiz: ') + L(path.title) + ' — ' + score + '/' + questions.length);
+    toast(tx('Quiz score save hoyeche: ', 'Quiz score saved: ') + score + '/' + questions.length,
+      score === questions.length ? 'success' : 'info');
+    renderAcademyAnalytics();
+  });
+}
+
+// ---------- Problem Builder structured output ----------
+function pbStructuredData(requirements, marking) {
+  const text = requirements.join(' ').toLowerCase();
+  const hasKw = (...words) => words.some(w => text.includes(w));
+  const stories = requirements.slice(0, 8).map(r =>
+    'As a user, I can ' + r.replace(/^(the system (must|should|shall)|users? (must|should|can)|must|should)\s+/i, '')
+      .replace(/\.$/, '').toLowerCase() + ', so the requirement is demonstrably met.');
+  const arch = ['Frontend: responsive web UI (component-based), one screen per major requirement.'];
+  arch.push(hasKw('api', 'backend', 'server', 'database', 'login', 'auth', 'payment', 'order', 'booking')
+    ? 'Backend: REST API with auth middleware, validation and structured error responses.'
+    : 'Backend: lightweight REST API (add only if data must persist/share).');
+  if (hasKw('database', 'store', 'save', 'history', 'record', 'order', 'booking', 'profile'))
+    arch.push('Database: relational tables per core entity + migrations + seed data for demo.');
+  if (hasKw('ai', 'ml', 'predict', 'recommend', 'chatbot', 'vision', 'nlp'))
+    arch.push('AI service: model behind an API endpoint; keys server-side; log predictions.');
+  if (hasKw('realtime', 'real-time', 'chat', 'notification', 'live'))
+    arch.push('Realtime: WebSocket channel for live updates/notifications.');
+  if (hasKw('payment', 'bkash', 'nagad', 'stripe', 'checkout'))
+    arch.push('Payments: sandbox gateway integration + webhook verification; never store card data.');
+  arch.push('Deployment: Docker + one-command run; .env.example documents every variable.');
+  const slug = (r) => r.toLowerCase().replace(/[^a-z0-9\s]/g, '').split(/\s+/)
+    .filter(w => w.length > 3 && !['must', 'should', 'system', 'user', 'users', 'feature'].includes(w))
+    .slice(0, 2).join('-') || 'resource';
+  const api = [...new Set(requirements.slice(0, 8).map(slug))].map(s =>
+    'GET /api/' + s + ' · POST /api/' + s + ' · GET /api/' + s + '/:id');
+  const chunk = Math.max(1, Math.ceil(requirements.length / 3));
+  const milestones = [
+    'M1 — Skeleton: repo, UI shell, routing, data model, run guide.',
+    'M2 — Core: ' + requirements.slice(0, chunk).join('; '),
+    'M3 — Complete: ' + (requirements.slice(chunk).join('; ') || 'remaining requirements + polish'),
+    'M4 — Ship: tests, README with screenshots, demo script mapped to marking criteria.',
+  ];
+  const testing = requirements.map(r => 'Verify end-to-end: ' + r)
+    .concat(marking.map(m => 'Marking check: ' + m))
+    .concat(['Empty/error states handled (no blank screens)', 'Mobile viewport checked (360px)',
+             'Fresh-clone run: README steps work on a clean machine']);
+  return { stories, arch, api, milestones, testing };
+}
+function pbStructuredHtml(requirements, marking) {
+  const d = pbStructuredData(requirements, marking);
+  const bn = LANG === 'bn';
+  const section = (title, items) => '<div class="pb-section"><h3>' + title + '</h3><ul>' +
+    items.map(i => '<li>' + esc(i) + '</li>').join('') + '</ul></div>';
+  return '<h3>' + (bn ? '🏗️ Structured build plan' : '🏗️ Structured build plan') + '</h3>' +
+    '<div class="pb-sections">' +
+    section(bn ? '👤 User stories' : '👤 User stories', d.stories) +
+    section(bn ? '🏛️ Architecture' : '🏛️ Architecture', d.arch) +
+    section(bn ? '🔌 API endpoints (suggested)' : '🔌 API endpoints (suggested)', d.api) +
+    section(bn ? '🏁 Milestones' : '🏁 Milestones', d.milestones) +
+    section(bn ? '🧪 Testing checklist' : '🧪 Testing checklist', d.testing) +
+    '</div><p class="hint">' + (bn
+      ? 'User story/API/architecture requirement theke heuristic vabe sajano — nijer design diye verify kore nio.'
+      : 'Stories/API/architecture are heuristic derivations from the requirements — verify against your own design.') + '</p>';
+}
+function pbPlanMarkdown(title, requirements, marking, aiPlan) {
+  const d = pbStructuredData(requirements, marking);
+  const list = (items, check) => items.map(i => (check ? '- [ ] ' : '- ') + i).join('\n');
+  return ['# ' + title, '', '## Requirements', list(requirements, true), '',
+    '## Marking criteria coverage', list(marking, true), '',
+    '## User stories', list(d.stories), '',
+    '## Architecture', list(d.arch), '',
+    '## API endpoints (suggested)', list(d.api.map(a => '`' + a + '`')), '',
+    '## Milestones', list(d.milestones), '',
+    '## Testing checklist', list(d.testing, true),
+    aiPlan ? '\n## AI build plan\n\n' + aiPlan : '',
+    '', '---', 'Generated by SWE-x-AI Problem Statement Builder.'].join('\n');
+}
+function saveBuilderHistory(title, requirements, marking, starterFiles, statement) {
+  const size = JSON.stringify(starterFiles).length;
+  saveHistoryItem({
+    id: 'pb-' + Date.now(), type: 'builder', ts: Date.now(), title,
+    summary: requirements.length + ' ' + tx('requirement', 'requirements') + ' · ' +
+      marking.length + ' ' + tx('marking criteria', 'marking criteria'),
+    data: { requirements, marking, statement: statement.slice(0, 4000),
+            files: size < 180000 ? starterFiles : null },
+  });
+  logActivity(tx('Problem statement plan baniyecho: ', 'Built a problem-statement plan: ') + title);
+  toast(tx('Plan ready + My Projects e save hoyeche', 'Plan ready + saved to My Projects'), 'success');
+}
+
+// ---------- global search + command palette (real local data) ----------
+function searchIndex() {
+  const items = [];
+  Object.keys(VIEWS).forEach(v => items.push({
+    icon: '◈', title: VIEWS[v](), hint: tx('View', 'View'), run: () => showView(v),
+  }));
+  (window.ACADEMY || []).forEach(path => items.push({
+    icon: path.icon, title: L(path.title), hint: tx('Academy path', 'Academy path'),
+    run: () => { showView('academy'); openPath = path.id; renderAcademyDetail(); },
+  }));
+  getHistory().forEach(item => items.push({
+    icon: (TYPE_META[item.type] || {}).icon || '▦', title: item.title,
+    hint: (TYPE_META[item.type] || {}).label ? TYPE_META[item.type].label() : item.type,
+    run: () => openHistoryItem(item.id),
+  }));
+  return items;
+}
+function paletteActions() {
+  const go = (view, focus) => () => showView(view, { focus });
+  return [
+    ...Object.keys(VIEWS).map(v => ({
+      icon: '◈', title: tx('Jao: ', 'Go to ') + VIEWS[v](), hint: tx('Navigate', 'Navigate'),
+      run: () => showView(v),
+    })),
+    { icon: '🎨', title: tx('Notun portfolio shuru koro', 'Start a new portfolio'), hint: 'Portfolio',
+      run: go('portfolio', 'pfInstruction') },
+    { icon: '🏆', title: tx('Hackathon judging shuru koro', 'Start hackathon judging'), hint: 'Hackathon',
+      run: go('hackathon', 'judgeBtn') },
+    { icon: '📥', title: tx('Bulk team import khulo', 'Open bulk team import'), hint: 'Hackathon',
+      run: () => { showView('hackathon'); $('hkBulkBox').open = true; $('hkBulk').focus(); } },
+    { icon: '🔍', title: tx('Repo analyze koro', 'Analyze a repository'), hint: 'Repos',
+      run: go('analysis', 'raUrl') },
+    { icon: '🧩', title: tx('Problem statement build koro', 'Build from a problem statement'), hint: 'Builder',
+      run: go('builder', 'pbText') },
+    { icon: '🎓', title: tx('Academy quiz dao', 'Take an Academy quiz'), hint: 'Academy',
+      run: () => { showView('academy'); if (!openPath && window.ACADEMY) { openPath = window.ACADEMY[0].id; renderAcademyDetail(); } } },
+    { icon: '🌙', title: tx('Theme toggle (dark/light)', 'Toggle theme (dark/light)'), hint: tx('Action', 'Action'),
+      run: () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark') },
+    { icon: 'বা', title: tx('Bhasha toggle (Bangla/English)', 'Toggle language (Bangla/English)'), hint: tx('Action', 'Action'),
+      run: () => $('langToggle').click() },
+    { icon: '⇤', title: tx('Sidebar collapse/expand', 'Collapse/expand sidebar'), hint: tx('Action', 'Action'),
+      run: toggleSidebar },
+    { icon: '⬇', title: tx('Sob local data export (JSON)', 'Export all local data (JSON)'), hint: tx('Action', 'Action'),
+      run: () => { showView('settings'); setTimeout(() => { const b = $('exportData'); if (b) b.click(); }, 80); } },
+  ];
+}
+function bindSearch() {
+  const input = $('globalSearch'), box = $('searchResults');
+  if (!input) return;
+  let results = [], sel = -1;
+  const close = () => { box.classList.add('hidden'); input.setAttribute('aria-expanded', 'false'); sel = -1; };
+  const render = () => {
+    const q = input.value.trim().toLowerCase();
+    results = searchIndex().filter(x => !q || x.title.toLowerCase().includes(q)).slice(0, 9);
+    box.innerHTML = results.length
+      ? results.map((r, i) => '<button class="search-item' + (i === sel ? ' sel' : '') +
+          '" role="option" data-i="' + i + '"><span aria-hidden="true">' + r.icon + '</span>' +
+          esc(r.title) + '<small>' + esc(r.hint) + '</small></button>').join('')
+      : '<div class="search-empty">' + tx('Kichu pawa gelo na — saved project, academy path ba view search koro.',
+          'No matches — search saved projects, academy paths, or views.') + '</div>';
+    box.classList.remove('hidden');
+    input.setAttribute('aria-expanded', 'true');
+    box.querySelectorAll('.search-item').forEach(b => b.addEventListener('click', () => {
+      const r = results[Number(b.dataset.i)]; close(); input.value = ''; if (r) r.run();
+    }));
+  };
+  input.addEventListener('input', () => { sel = -1; render(); });
+  input.addEventListener('focus', render);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      sel = e.key === 'ArrowDown' ? Math.min(results.length - 1, sel + 1) : Math.max(0, sel - 1);
+      render();
+    } else if (e.key === 'Enter' && results[sel >= 0 ? sel : 0]) {
+      const r = results[sel >= 0 ? sel : 0]; close(); input.value = ''; r.run();
+    } else if (e.key === 'Escape') { close(); input.blur(); }
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.global-search')) close();
+  });
+}
+let paletteSel = 0, paletteResults = [];
+function openPalette() {
+  $('paletteOverlay').classList.remove('hidden');
+  const input = $('paletteInput');
+  input.value = ''; paletteSel = 0;
+  renderPalette('');
+  setTimeout(() => input.focus(), 30);
+}
+function closePalette() { $('paletteOverlay').classList.add('hidden'); }
+function renderPalette(q) {
+  const query = q.trim().toLowerCase();
+  paletteResults = [...paletteActions(), ...searchIndex().filter(x => x.hint !== tx('View', 'View'))]
+    .filter(x => !query || x.title.toLowerCase().includes(query)).slice(0, 12);
+  paletteSel = Math.min(paletteSel, Math.max(0, paletteResults.length - 1));
+  $('paletteList').innerHTML = paletteResults.length
+    ? paletteResults.map((r, i) => '<li class="palette-item' + (i === paletteSel ? ' sel' : '') +
+        '" role="option" aria-selected="' + (i === paletteSel) + '" data-i="' + i + '">' +
+        '<span aria-hidden="true">' + r.icon + '</span>' + esc(r.title) +
+        '<small>' + esc(r.hint) + '</small></li>').join('')
+    : '<li class="search-empty">' + tx('Kono command mile nai.', 'No matching commands.') + '</li>';
+  $('paletteList').querySelectorAll('.palette-item').forEach(li =>
+    li.addEventListener('click', () => runPalette(Number(li.dataset.i))));
+}
+function runPalette(i) {
+  const r = paletteResults[i];
+  closePalette();
+  if (r) r.run();
+}
+function bindPalette() {
+  $('paletteBtn').addEventListener('click', openPalette);
+  $('paletteOverlay').addEventListener('click', (e) => {
+    if (e.target === $('paletteOverlay')) closePalette();
+  });
+  $('paletteInput').addEventListener('input', (e) => { paletteSel = 0; renderPalette(e.target.value); });
+  $('paletteInput').addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); paletteSel = Math.min(paletteResults.length - 1, paletteSel + 1); renderPalette(e.target.value); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); paletteSel = Math.max(0, paletteSel - 1); renderPalette(e.target.value); }
+    else if (e.key === 'Enter') runPalette(paletteSel);
+    else if (e.key === 'Escape') closePalette();
+  });
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      $('paletteOverlay').classList.contains('hidden') ? openPalette() : closePalette();
+    }
+  });
+}
+
 // ---------- init ----------
-applyLang();
-renderAcademy();
+function initApp() {
+  window.__swexRerender = () => {
+    updateNavCounts();
+    $('viewTitle').textContent = VIEWS[CURRENT_VIEW]();
+    renderHeroStats();
+    if (CURRENT_VIEW === 'overview') renderOverview();
+    if (CURRENT_VIEW === 'projects') renderProjects();
+    if (CURRENT_VIEW === 'reports') renderReports();
+    if (CURRENT_VIEW === 'integrations') renderIntegrations();
+    if (CURRENT_VIEW === 'settings') renderSettings();
+    renderAcademyAnalytics();
+  };
+  window.__swexConfigReady = () => { if (CURRENT_VIEW === 'integrations') renderIntegrations(); };
+  if (getSettings().motion) document.documentElement.dataset.motion = getSettings().motion;
+  if (getSettings().sidebarCollapsed) $('appShell').classList.add('collapsed');
+  applyLang();
+  renderAcademy();
+  document.querySelectorAll('[data-view]').forEach(b =>
+    b.addEventListener('click', () => showView(b.dataset.view)));
+  bindGoto(document);
+  $('sidebarCollapse').addEventListener('click', toggleSidebar);
+  $('mobileNavBtn').addEventListener('click', () => {
+    $('appShell').classList.add('nav-open'); $('navScrim').hidden = false;
+  });
+  $('bottomMoreBtn').addEventListener('click', () => {
+    $('appShell').classList.add('nav-open'); $('navScrim').hidden = false;
+  });
+  $('navScrim').addEventListener('click', closeMobileNav);
+  // Portfolio device preview + accent presets
+  document.querySelectorAll('[data-device]').forEach(btn => btn.addEventListener('click', () => {
+    document.querySelectorAll('[data-device]').forEach(b => {
+      b.classList.toggle('active', b === btn);
+      b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+    });
+    $('pfFrameWrap').dataset.device = btn.dataset.device;
+  }));
+  document.querySelectorAll('[data-accent]').forEach(btn => btn.addEventListener('click', () => {
+    const colorInput = document.querySelector('#portfolioForm input[name=color]');
+    if (colorInput) colorInput.value = btn.dataset.accent;
+    if (portfolio) {
+      portfolio.css = portfolio.css.replace(/--accent:#[0-9a-f]{6}/i, '--accent:' + btn.dataset.accent);
+      renderPortfolio(); updatePortfolioHistory();
+    }
+    toast(tx('Accent: ', 'Accent: ') + btn.dataset.accent, 'info');
+  }));
+  bindSearch();
+  bindPalette();
+  updateNavCounts();
+  const hashView = (location.hash || '').replace('#', '');
+  const visited = getSettings().visited;
+  showView(VIEWS[hashView] ? hashView : (visited ? 'overview' : 'home'));
+  if (!visited) setSetting('visited', true);
+}
+
+// ---------- init ----------
+initApp();

@@ -1,0 +1,31 @@
+services:
+  swe-x-ai:
+    build: .
+    image: swe-x-ai:latest
+    container_name: swe-x-ai
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      PORT: "3000"
+      HOST: "0.0.0.0"
+    # Optional: copy .env.example to .env to enable AI / GitHub token.
+    # The app runs fine without it (heuristics mode).
+    env_file:
+      - path: .env
+        required: false
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
