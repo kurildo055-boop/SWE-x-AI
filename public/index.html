@@ -88,6 +88,30 @@
     <div class="card">
       <h2>🏆 <span data-i18n="hkTitle">Judge a hackathon</span></h2>
       <p class="hint" data-i18n="hkHint">Add every team's repository. Each project is scored with 10 tests — 8 deterministic evidence checks from the repo itself, plus Innovation and Impact (AI-judged when an API key is configured, otherwise a clearly-labeled heuristic).</p>
+      <div class="mode-toggle" role="radiogroup" aria-label="Judging mode">
+        <label class="mode-option"><input type="radio" name="hkMode" value="statement">
+          <span>📋 <span data-i18n="hkModeStatement">Judge with problem statement</span></span></label>
+        <label class="mode-option"><input type="radio" name="hkMode" value="general" checked>
+          <span>⚖️ <span data-i18n="hkModeGeneral">Without problem statement (general)</span></span></label>
+      </div>
+      <div id="hkStatementBox" class="hidden">
+        <p class="hint" data-i18n="hkStatementHint">Give the problem statement all teams built on. Every project is then marked requirement-by-requirement against it: what is covered, what is missing, why marks were deducted, and who is ahead and why.</p>
+        <div class="row wrap">
+          <label class="grow"><span>Problem statement PDF</span><input id="hkPdf" type="file" accept=".pdf"></label>
+        </div>
+        <label><span data-i18n="hkStatement">…or paste the problem statement</span>
+          <textarea id="hkStatement" rows="7" placeholder="Problem statement, requirements, features teams must build..."></textarea></label>
+        <label><span data-i18n="hkCriteria">Marking criteria (optional, one per line — e.g. &quot;User authentication: 20&quot;)</span>
+          <textarea id="hkCriteria" rows="3" placeholder="Leave empty to auto-extract requirements from the statement"></textarea></label>
+        <div class="row wrap">
+          <label class="inline"><span data-i18n="hkTotalMarks">Total marks</span>
+            <input id="hkTotalMarks" type="number" min="1" value="100" style="width:80px"></label>
+          <label class="inline"><span data-i18n="hkReqWeight">Requirement coverage weight %</span>
+            <input id="hkReqWeight" type="number" min="0" max="100" value="60" style="width:80px"></label>
+          <span class="hint" id="hkWeightNote"></span>
+        </div>
+        <p id="hkPdfStatus" class="hint"></p>
+      </div>
       <div id="teamRows"></div>
       <div class="row wrap">
         <button id="addTeam" class="btn ghost">+ <span data-i18n="hkAddTeam">Add team</span></button>

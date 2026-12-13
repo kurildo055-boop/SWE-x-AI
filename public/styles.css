@@ -96,3 +96,14 @@ ul.tight li{margin:5px 0}
 footer{text-align:center;color:var(--muted);padding:24px;font-size:13px}
 .spinner{display:inline-block;width:14px;height:14px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin .7s linear infinite;vertical-align:-2px;margin-right:6px}
 @keyframes spin{to{transform:rotate(360deg)}}
+.mode-toggle{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0}
+.mode-option{display:flex;align-items:center;gap:8px;margin:0;padding:10px 16px;border:1px solid var(--border);
+  border-radius:999px;background:var(--surface2);cursor:pointer;font-weight:600;color:var(--muted);transition:.2s}
+.mode-option span{display:inline;margin:0;color:inherit}
+.mode-option:has(input:checked){background:linear-gradient(90deg,var(--accent),#5a3df0);color:#fff;border-color:transparent}
+.mode-option input{accent-color:#fff}
+#hkStatementBox{border:1px dashed var(--border);border-radius:var(--radius);padding:6px 18px 14px;margin-bottom:16px;background:var(--surface2)}
+.table-scroll{overflow-x:auto}
+details{margin:12px 0}
+details>summary{cursor:pointer;padding:8px 0}
+.card h4{margin:18px 0 6px}

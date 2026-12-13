@@ -13,6 +13,11 @@ const I18N = {
     pfPreview:'Live preview', copyHtml:'Copy HTML', pfEdit:'Ask for a change (Bangla or English)', pfApply:'Apply change', pfCode:'Generated code',
     hkTitle:'Judge a hackathon', hkHint:'Add every team\'s repository. Each project is scored with 10 tests — 8 deterministic evidence checks from the repo itself, plus Innovation and Impact (AI-judged when an API key is configured, otherwise a clearly-labeled heuristic).',
     hkAddTeam:'Add team', hkTopN:'Winners (top N)', hkJudge:'Run 10 tests & rank',
+    hkModeStatement:'Judge with problem statement', hkModeGeneral:'Without problem statement (general)',
+    hkStatementHint:'Give the problem statement all teams built on. Every project is then marked requirement-by-requirement against it: what is covered, what is missing, why marks were deducted, and who is ahead and why.',
+    hkStatement:'…or paste the problem statement',
+    hkCriteria:'Marking criteria (optional, one per line — e.g. "User authentication: 20")',
+    hkTotalMarks:'Total marks', hkReqWeight:'Requirement coverage weight %',
     raTitle:'Analyze a repository', raSingle:'Single repo', raFullstack:'Fullstack (frontend + backend)', raRepoUrl:'GitHub repository URL',
     raZip:'Project ZIP file', raAnalyze:'Analyze',
     acTitle:'AI Engineer — 8 career paths, A to Z',
@@ -31,6 +36,11 @@ const I18N = {
     pfPreview:'Live preview', copyHtml:'HTML copy', pfEdit:'Change chao (Bangla ba English e)', pfApply:'Change apply koro', pfCode:'Generated code',
     hkTitle:'Hackathon judge koro', hkHint:'Prottek team er repository add koro. Prottek project 10ta test e score pabe — repo theke 8ta deterministic evidence check, plus Innovation ar Impact (API key thakle AI judge, na thakle clearly-labeled heuristic).',
     hkAddTeam:'Team add koro', hkTopN:'Winner (top N)', hkJudge:'10 test chalao & rank koro',
+    hkModeStatement:'Problem statement diye judge koro', hkModeGeneral:'Problem statement chara (general)',
+    hkStatementHint:'Team gula je problem statement er upor project korse seta dao. Tokhon prottek project requirement-by-requirement marking hobe: konta cover hoise, konta miss, keno mark kom pelo, ar ke keno agay ache — sob details shoho.',
+    hkStatement:'…ba problem statement paste koro',
+    hkCriteria:'Marking criteria (optional, proti line e ekta — jemon "User authentication: 20")',
+    hkTotalMarks:'Total marks', hkReqWeight:'Requirement coverage weight %',
     raTitle:'Repository analyze koro', raSingle:'Single repo', raFullstack:'Fullstack (frontend + backend)', raRepoUrl:'GitHub repository URL',
     raZip:'Project ZIP file', raAnalyze:'Analyze koro',
     acTitle:'AI Engineer — 8ta career path, A to Z',
@@ -51,7 +61,7 @@ function applyLang() {
   localStorage.setItem('swe-lang', LANG);
 }
 document.getElementById('langToggle').addEventListener('click', () => {
-  LANG = LANG === 'bn' ? 'en' : 'bn'; applyLang(); renderAcademy();
+  LANG = LANG === 'bn' ? 'en' : 'bn'; applyLang(); renderAcademy(); hkSyncMode();
 });
 
 // ---------- theme ----------
@@ -130,7 +140,8 @@ async function fetchGithubProject(url) {
     if (rd.content) readme = decodeURIComponent(escape(atob(rd.content.replace(/\n/g, ''))));
   } catch (_) {}
   return {
-    name: meta.full_name, description: meta.description || '', url: meta.html_url,
+    name: meta.full_name, owner, repo, branch,
+    description: meta.description || '', url: meta.html_url,
     stars: meta.stargazers_count || 0, forks: meta.forks_count || 0,
     topics: meta.topics || [], createdAt: meta.created_at, pushedAt: meta.pushed_at,
     files: tree, languages, readme, source: 'github'
@@ -432,24 +443,493 @@ function heuristicInnovationImpact(p) {
   const impact = Math.min(10, 3 + Math.min(4, Math.log10((p.stars || 0) + 1) * 2) + (p.description ? 1.5 : 0) + ((p.topics || []).length ? 1 : 0));
   return { innovation: Math.round(innovation * 10) / 10, impact: Math.round(impact * 10) / 10 };
 }
+// ---------- Hackathon Judge: problem-statement mode (pure logic) ----------
+// [hk-pure-start] Self-contained helpers (also unit-tested in Node by
+// extracting this block). No DOM / fetch access in here.
+const HK_STOPWORDS = new Set(('the a an and or of to in for with on by is are be will should must shall can ' +
+  'system application app project user users feature features build develop create implement using use used ' +
+  'that this from into their they them then than also each any all one two per via etc including include includes ' +
+  'korte hobe lagbe thakte hobe jeno jate ar ebong ba diye theke jonno hobe ache thakbe korte parbe based online shopping').split(' '));
+const HK_SYNONYMS = {
+  login: ['login', 'signin', 'sign-in', 'authentication', 'auth'],
+  registration: ['registration', 'register', 'signup', 'sign-up'],
+  password: ['password', 'forgot', 'reset-password'],
+  profile: ['profile', 'account'],
+  dashboard: ['dashboard', 'admin-panel'],
+  admin: ['admin'],
+  payment: ['payment', 'checkout', 'stripe', 'bkash', 'nagad', 'sslcommerz'],
+  cart: ['cart', 'basket'],
+  order: ['order', 'orders'],
+  booking: ['booking', 'reservation', 'appointment', 'schedule'],
+  search: ['search'],
+  filter: ['filter', 'filtering'],
+  notification: ['notification', 'notify', 'alert'],
+  chat: ['chat', 'messaging', 'message'],
+  email: ['email', 'mail', 'nodemailer', 'smtp'],
+  sms: ['sms', 'twilio'],
+  map: ['map', 'location', 'geolocation', 'leaflet', 'google-maps'],
+  upload: ['upload', 'file-upload', 'multer', 'cloudinary'],
+  image: ['image', 'photo', 'picture', 'gallery'],
+  video: ['video', 'streaming'],
+  voice: ['voice', 'speech', 'audio'],
+  report: ['report', 'analytics', 'statistics', 'chart'],
+  recommendation: ['recommendation', 'recommend', 'suggestion'],
+  rating: ['rating', 'review', 'feedback'],
+  comment: ['comment'],
+  blog: ['blog', 'post', 'article'],
+  attendance: ['attendance'],
+  inventory: ['inventory', 'stock'],
+  qr: ['qr', 'qrcode', 'barcode'],
+  api: ['api', 'rest', 'endpoint', 'routes'],
+  database: ['database', 'mongodb', 'mysql', 'postgres', 'sqlite', 'prisma', 'mongoose'],
+  realtime: ['realtime', 'real-time', 'websocket', 'socket.io', 'socket'],
+  ai: ['ai', 'machine-learning', 'ml-model', 'prediction', 'chatbot', 'llm', 'openai'],
+  translation: ['translation', 'translate', 'i18n', 'language'],
+  security: ['security', 'secure', 'jwt', 'encryption', 'hash', 'bcrypt'],
+  test: ['test', 'testing', 'jest', 'pytest'],
+  deploy: ['deploy', 'docker', 'vercel', 'netlify', 'render'],
+  responsive: ['responsive', 'mobile', 'tailwind', 'bootstrap'],
+};
+function hkEscapeRe(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+function hkTermIn(term, corpus) {
+  if (!term || !corpus) return false;
+  if (term.length <= 4) return new RegExp('(^|[^a-z0-9])' + hkEscapeRe(term) + '([^a-z0-9]|$)').test(corpus);
+  return corpus.includes(term);
+}
+// Keyword groups for a requirement: each group is [canonical, ...synonyms].
+// A group counts as matched when ANY of its terms appears in the evidence.
+function hkKeywordGroups(text) {
+  const lower = ' ' + String(text || '').toLowerCase() + ' ';
+  const groups = [];
+  const used = new Set();
+  for (const [canonical, terms] of Object.entries(HK_SYNONYMS)) {
+    if (terms.some(term => hkTermIn(term, lower))) {
+      groups.push(terms.slice());
+      terms.forEach(term => used.add(term));
+    }
+  }
+  const tokens = lower.replace(/[^a-z0-9\s-]/g, ' ').split(/\s+/)
+    .filter(w => w.length >= 3 && !HK_STOPWORDS.has(w) && !used.has(w));
+  for (const token of [...new Set(tokens)]) {
+    if (groups.length >= 8) break;
+    groups.push([token]);
+  }
+  return groups.slice(0, 8);
+}
+function hkCleanItem(line) {
+  return String(line || '').replace(/^\s*(?:[-*•·]|\d+[.)])\s*/, '').trim().slice(0, 220);
+}
+// Extract scored items: organizer marking criteria win when provided,
+// otherwise requirements are extracted from the problem statement.
+function hkExtractItems(statement, criteriaText) {
+  const criteriaLines = String(criteriaText || '').split('\n').map(s => s.trim()).filter(Boolean);
+  if (criteriaLines.length) {
+    const items = criteriaLines.map(line => {
+      const m = line.match(/^(.*?)[\s:–—(-]*(\d+(?:\.\d+)?)\s*(?:marks?|points?|%)?\s*\)?\s*$/i);
+      const hasMarks = m && m[1].trim().length >= 3 && /\d/.test(line);
+      const text = hkCleanItem(hasMarks ? m[1] : line);
+      return { text, marks: hasMarks ? Number(m[2]) : null, groups: hkKeywordGroups(text) };
+    }).filter(x => x.text.length >= 3);
+    if (items.length) return { items: items.slice(0, 20), source: 'criteria' };
+  }
+  const text = String(statement || '');
+  const markRe = /(mark|score|point|criteria|evaluation|judg|weight|%)/i;
+  const bulletLines = text.split('\n')
+    .filter(l => /^\s*(?:[-*•·]|\d+[.)])\s+/.test(l))
+    .map(hkCleanItem)
+    .filter(l => l.length >= 15 && !markRe.test(l));
+  let reqs = [...new Set(bulletLines)];
+  if (reqs.length < 3) {
+    const reqRe = /(must|should|required|requirement|feature|implement|build|develop|create|support|allow|user can|system shall|lagbe|korte hobe|thakte hobe)/i;
+    const sentences = text.split(/\n|(?<=[.;])\s+/).map(hkCleanItem).filter(s => s.length > 15);
+    reqs = [...new Set(sentences.filter(s => reqRe.test(s) && !markRe.test(s)))];
+    if (reqs.length < 3) reqs = [...new Set(sentences)].slice(0, 8);
+  }
+  const items = reqs.slice(0, 15).map(t => ({ text: t, marks: null, groups: hkKeywordGroups(t) }));
+  return { items, source: 'heuristic' };
+}
+// Check every item against repo evidence: file paths (strong), key-file
+// contents (strong), README/description/topics (claimed, weaker).
+function hkCheckRequirements(project, items, bn) {
+  const files = project.files || [];
+  const pathCorpus = files.join('\n').toLowerCase();
+  const keyText = (project.keyFiles || []).map(f => f.path + '\n' + f.content).join('\n').toLowerCase();
+  const textCorpus = ((project.description || '') + ' ' + (project.topics || []).join(' ') + ' ' +
+    (project.readme || '')).toLowerCase();
+  return items.map(item => {
+    const groups = item.groups && item.groups.length ? item.groups : hkKeywordGroups(item.text);
+    const matchedTerms = [], evidenceFiles = [];
+    let strong = 0, matchedWeight = 0, strongWeight = 0;
+    const totalWeight = groups.reduce((sum, g) => sum + (g.length > 1 ? 2 : 1), 0) || 1;
+    for (const group of groups) {
+      const weight = group.length > 1 ? 2 : 1;
+      const pathTerm = group.find(term => hkTermIn(term, pathCorpus));
+      const keyTerm = group.find(term => hkTermIn(term, keyText));
+      const textTerm = group.find(term => hkTermIn(term, textCorpus));
+      const term = pathTerm || keyTerm || textTerm;
+      if (!term) continue;
+      matchedTerms.push(term);
+      matchedWeight += weight;
+      if (pathTerm || keyTerm) {
+        strong++; strongWeight += weight;
+        const file = files.find(f => term.length > 2 && f.toLowerCase().includes(term));
+        if (file && evidenceFiles.length < 2 && !evidenceFiles.includes(file)) evidenceFiles.push(file);
+      }
+    }
+    const ratio = groups.length ? matchedWeight / totalWeight : 0;
+    const strongRatio = groups.length ? strongWeight / totalWeight : 0;
+    let status = 'missing';
+    if (ratio >= 0.6 && strongRatio >= 0.34) status = 'covered';
+    else if (ratio >= 0.25) status = 'partial';
+    const value = status === 'covered' ? 1 : status === 'partial' ? 0.5 : 0;
+    let evidence;
+    if (!matchedTerms.length) {
+      evidence = bn ? 'Repo te ei requirement er kono evidence pawa jay nai (file, README, code — kothao na).'
+                    : 'No evidence of this requirement anywhere in the repo (files, README, or code).';
+    } else if (evidenceFiles.length) {
+      evidence = (bn ? 'Evidence: ' : 'Evidence: ') + evidenceFiles.join(', ') +
+        ' · ' + (bn ? 'matched keyword: ' : 'matched keywords: ') + matchedTerms.join(', ');
+    } else if (strong > 0) {
+      evidence = (bn ? 'Code/config file e matched keyword: ' : 'Matched in code/config files: ') + matchedTerms.join(', ');
+    } else if (status === 'missing') {
+      evidence = bn ? 'Shudhu halka ullekh ache (' + matchedTerms.join(', ') + ') — requirement cover korar moto evidence na.'
+                    : 'Only a weak mention (' + matchedTerms.join(', ') + ') — not enough evidence of coverage.';
+    } else {
+      evidence = bn ? 'Shudhu README/description e ullekh ache (' + matchedTerms.join(', ') + '), kintu code/file evidence durbol.'
+                    : 'Only mentioned in README/description (' + matchedTerms.join(', ') + '); code/file evidence is weak.';
+    }
+    return { text: item.text, marks: item.marks == null ? null : item.marks,
+             status, value, evidence, matchedTerms };
+  });
+}
+const hkRound1 = (n) => Math.round(n * 10) / 10;
+// Transparent weighted total: requirement coverage vs 10-test quality.
+function hkComputeMarks(verdicts, qualityTotal100, totalMarks, reqWeight) {
+  const reqMax = totalMarks * reqWeight / 100;
+  const qualityMax = totalMarks - reqMax;
+  const weights = verdicts.map(v => (v.marks != null && v.marks > 0 ? v.marks : 1));
+  const weightSum = weights.reduce((s, w) => s + w, 0) || 1;
+  const scored = verdicts.map((v, i) => {
+    const max = reqMax * weights[i] / weightSum;
+    return { ...v, max: hkRound1(max), earned: hkRound1(max * v.value), lost: hkRound1(max * (1 - v.value)) };
+  });
+  const reqEarned = hkRound1(scored.reduce((s, v) => s + v.earned, 0));
+  const qualityEarned = hkRound1(qualityMax * Math.max(0, qualityTotal100) / 100);
+  return { verdicts: scored, reqMax: hkRound1(reqMax), reqEarned,
+           qualityMax: hkRound1(qualityMax), qualityEarned,
+           total: hkRound1(reqEarned + qualityEarned), totalMarks, reqWeight };
+}
+function hkTeamInsights(scored, tests, bn) {
+  const deductions = [], mistakes = [], strengths = [], suggestions = [];
+  const covered = scored.verdicts.filter(v => v.status === 'covered');
+  const partial = scored.verdicts.filter(v => v.status === 'partial');
+  const missing = scored.verdicts.filter(v => v.status === 'missing');
+  missing.forEach(v => {
+    deductions.push((bn ? 'Requirement miss: "' : 'Missing requirement: "') + v.text + '" → −' + v.lost +
+      (bn ? ' marks' : ' marks'));
+    mistakes.push((bn ? 'Ei requirement ta implement kora hoy nai / evidence nai: ' : 'Not implemented / no evidence: ') + v.text);
+    suggestions.push((bn ? 'Implement kore README te document koro: ' : 'Implement and document in the README: ') + v.text);
+  });
+  partial.forEach(v => {
+    deductions.push((bn ? 'Requirement partial: "' : 'Partial requirement: "') + v.text + '" → −' + v.lost +
+      (bn ? ' marks' : ' marks'));
+    mistakes.push((bn ? 'Partial / durbol evidence: ' : 'Partial / weak evidence: ') + v.text);
+    suggestions.push((bn ? 'Complete kore code + README evidence strong koro: ' : 'Complete it and strengthen code + README evidence: ') + v.text);
+  });
+  (tests || []).filter(x => x.score <= 4).forEach(x => {
+    const lost = hkRound1(scored.qualityMax * (10 - x.score) / 100);
+    deductions.push((bn ? 'Quality test durbol: ' : 'Weak quality test: ') + x.name + ' (' + x.score + '/10) → −' + lost +
+      (bn ? ' marks' : ' marks'));
+    mistakes.push(x.name + ': ' + x.note);
+    suggestions.push((bn ? 'Improve koro: ' : 'Improve: ') + x.name + ' — ' + x.note);
+  });
+  if (covered.length) strengths.push((bn ? covered.length + '/' + scored.verdicts.length +
+    ' requirement fully cover koreche.' : 'Fully covers ' + covered.length + '/' + scored.verdicts.length + ' requirements.'));
+  (tests || []).filter(x => x.score >= 8).forEach(x =>
+    strengths.push(x.name + ' strong (' + x.score + '/10).'));
+  if (!deductions.length) deductions.push(bn ? 'Boro kono deduction nai — pray sob requirement cover.' :
+    'No major deductions — nearly everything is covered.');
+  return { deductions, mistakes, strengths, suggestions };
+}
+// Why the team ahead is ahead of the next team.
+function hkGapExplanation(ahead, behind, bn) {
+  const diff = hkRound1(ahead.total - behind.total);
+  const reqDiff = hkRound1(ahead.reqEarned - behind.reqEarned);
+  const qualityDiff = hkRound1(ahead.qualityEarned - behind.qualityEarned);
+  const drivers = [];
+  (ahead.verdicts || []).forEach((v, i) => {
+    const other = (behind.verdicts || [])[i];
+    if (other && v.value > other.value) drivers.push(v.text);
+  });
+  let why;
+  if (diff === 0) why = bn ? 'Score soman — requirement coverage ar quality mile tie.'
+                            : 'Scores are tied across requirement coverage and quality.';
+  else if (Math.abs(reqDiff) >= Math.abs(qualityDiff)) {
+    why = bn ? 'Main karon requirement coverage: ' + ahead.team + ' ' + Math.abs(reqDiff) +
+      ' marks beshi peyeche requirement e' + (drivers.length ? ' (jemon: ' + drivers.slice(0, 3).join('; ') + ')' : '') + '.'
+             : 'Mainly requirement coverage: ' + ahead.team + ' earned ' + Math.abs(reqDiff) +
+      ' more requirement marks' + (drivers.length ? ' (e.g. ' + drivers.slice(0, 3).join('; ') + ')' : '') + '.';
+  } else {
+    why = bn ? 'Main karon project quality (10 test): ' + ahead.team + ' ' + Math.abs(qualityDiff) +
+      ' marks beshi peyeche quality te, requirement coverage pray kachakachi.'
+             : 'Mainly project quality (10 tests): ' + ahead.team + ' earned ' + Math.abs(qualityDiff) +
+      ' more quality marks, with similar requirement coverage.';
+  }
+  return (bn ? ahead.team + ' agay ache ' + behind.team + ' er cheye ' + diff + ' marks e. '
+             : ahead.team + ' is ahead of ' + behind.team + ' by ' + diff + ' marks. ') + why;
+}
+// [hk-pure-end]
+
+// Fetch a few key files as extra requirement evidence (statement mode only,
+// bounded so 100-team events stay within GitHub rate limits).
+async function hkFetchKeyFiles(p, items) {
+  if (!p.owner || !p.repo) return [];
+  const terms = [...new Set(items.flatMap(i => (i.groups || []).flat()))].filter(x => x.length > 3);
+  const preferred = p.files.filter(f =>
+    /(^|\/)(package\.json|requirements\.txt|pyproject\.toml|composer\.json|pom\.xml|go\.mod)$/.test(f));
+  const matching = p.files.filter(f => /\.(js|ts|tsx|jsx|py|java|php|go|html|md)$/.test(f) &&
+    !/(lock|node_modules)/.test(f) && terms.some(term => f.toLowerCase().includes(term)));
+  const candidates = [...new Set([...preferred, ...matching])].slice(0, 6);
+  const out = [];
+  for (const path of candidates) {
+    try {
+      const data = await gh('/repos/' + p.owner + '/' + p.repo + '/contents/' +
+        path.split('/').map(encodeURIComponent).join('/') + '?ref=' + encodeURIComponent(p.branch || 'main'));
+      if (!data.content) continue;
+      const binary = atob(data.content.replace(/\n/g, ''));
+      const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+      out.push({ path, content: new TextDecoder().decode(bytes).slice(0, 4000) });
+    } catch (_) { /* evidence is best-effort */ }
+  }
+  return out;
+}
+// AI requirement extraction (only when no organizer criteria were given).
+async function hkExtractItemsAI(statement) {
+  const reply = await askAI(
+    'Extract the concrete, checkable requirements from this hackathon problem statement. ' +
+    'Reply ONLY with JSON: {"requirements":[{"text":"short requirement","keywords":["keyword1","keyword2"]}]}. Max 15 requirements.',
+    statement.slice(0, 12000));
+  if (!reply) return null;
+  try {
+    const j = JSON.parse(reply.match(/\{[\s\S]*\}/)[0]);
+    const items = (j.requirements || []).map(r => {
+      const text = hkCleanItem(r.text || '');
+      const keywords = (r.keywords || []).map(k => String(k).toLowerCase().trim()).filter(Boolean);
+      return { text, marks: null,
+               groups: keywords.length ? keywords.slice(0, 8).map(k => [k]) : hkKeywordGroups(text) };
+    }).filter(x => x.text.length >= 5);
+    return items.length ? { items: items.slice(0, 15), source: 'ai' } : null;
+  } catch (_) { return null; }
+}
+// One combined AI call per team: innovation/impact + requirement verdicts.
+async function hkJudgeTeamAI(p, items, bn) {
+  const reply = await askAI(
+    'You are a strict hackathon judge. Judge ONLY from the evidence given. Reply ONLY with JSON: ' +
+    '{"innovation":0-10,"impact":0-10,"reason":"one sentence",' +
+    '"verdicts":[{"i":0,"status":"covered|partial|missing","evidence":"short evidence note"}],' +
+    '"mistakes":["..."],"strengths":["..."],"suggestions":["..."]}. ' +
+    'Write evidence/mistakes/strengths/suggestions in ' + (bn ? 'Roman Bangla (Banglish)' : 'English') + '.',
+    'Project: ' + p.name + '\nDescription: ' + p.description + '\nTopics: ' + (p.topics || []).join(', ') +
+    '\nRequirements:\n' + items.map((x, i) => i + '. ' + x.text).join('\n') +
+    '\nFiles (' + p.files.length + '): ' + p.files.slice(0, 150).join(', ') +
+    '\nREADME excerpt: ' + (p.readme || '').slice(0, 3000) +
+    '\nKey files:\n' + (p.keyFiles || []).map(f => '--- ' + f.path + ' ---\n' + f.content.slice(0, 1500)).join('\n').slice(0, 6000));
+  if (!reply) return null;
+  try {
+    const j = JSON.parse(reply.match(/\{[\s\S]*\}/)[0]);
+    if (!Array.isArray(j.verdicts)) return null;
+    return j;
+  } catch (_) { return null; }
+}
+
+// Mode toggle + PDF upload for the problem statement.
+function hkSyncMode() {
+  const mode = document.querySelector('input[name=hkMode]:checked').value;
+  $('hkStatementBox').classList.toggle('hidden', mode !== 'statement');
+  const w = Math.max(0, Math.min(100, parseInt($('hkReqWeight').value, 10) || 0));
+  $('hkWeightNote').textContent = LANG === 'bn'
+    ? '= Requirement coverage ' + w + '% + Quality (10 test) ' + (100 - w) + '%'
+    : '= Requirement coverage ' + w + '% + Quality (10 tests) ' + (100 - w) + '%';
+}
+document.querySelectorAll('input[name=hkMode]').forEach(r => r.addEventListener('change', hkSyncMode));
+$('hkReqWeight').addEventListener('input', hkSyncMode);
+hkSyncMode();
+$('hkPdf').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const status = $('hkPdfStatus');
+  busy(status, LANG === 'bn' ? 'PDF theke text ber kora hocche…' : 'Extracting text from PDF…');
+  try {
+    const text = await extractPdfText(file);
+    if (text.length > 80) {
+      $('hkStatement').value = text;
+      status.textContent = (LANG === 'bn' ? 'PDF theke problem statement pawa geche (' : 'Problem statement extracted from PDF (') +
+        text.length + ' chars). ' + (LANG === 'bn' ? 'Check kore judge chap dao.' : 'Review it, then run judging.');
+    } else {
+      status.textContent = LANG === 'bn'
+        ? 'Ei PDF theke text ber kora gelo na (scanned/complex hote pare). Problem statement ta paste kore dao.'
+        : 'Could not extract text from this PDF (it may be scanned/complex). Please paste the problem statement.';
+    }
+  } catch (err) {
+    status.textContent = '⚠️ ' + err.message + (LANG === 'bn' ? ' — text paste kore dao.' : ' — please paste the text.');
+  }
+});
+
+function hkStatusBadge(status, bn) {
+  if (status === 'covered') return '<span class="pass">✓ ' + (bn ? 'Covered' : 'Covered') + '</span>';
+  if (status === 'partial') return '<span class="partial">◐ Partial</span>';
+  return '<span class="fail">✗ ' + (bn ? 'Missing' : 'Missing') + '</span>';
+}
+function hkRenderStatementResults(results, meta) {
+  const bn = LANG === 'bn';
+  const medals = ['🥇', '🥈', '🥉'];
+  const valid = results.filter(r => r.scored);
+  const sourceLabel = meta.source === 'criteria'
+    ? (bn ? 'organizer er marking criteria' : 'organizer marking criteria')
+    : meta.source === 'ai' ? (bn ? 'AI-extracted requirement' : 'AI-extracted requirements')
+    : (bn ? 'heuristic-extracted requirement (AI key nai)' : 'heuristic-extracted requirements (no AI key)');
+  const gaps = [];
+  for (let i = 0; i + 1 < valid.length; i++) {
+    gaps.push('<li><b>#' + (i + 1) + ' vs #' + (i + 2) + ':</b> ' +
+      esc(hkGapExplanation(
+        { team: valid[i].team, ...valid[i].scored },
+        { team: valid[i + 1].team, ...valid[i + 1].scored }, bn)) + '</li>');
+  }
+  $('hkResults').innerHTML = `<div class="card">
+    <h2>🏆 ${bn ? 'Result — Problem Statement onujayi marking (Top ' + meta.topN + ')' :
+      'Results — Marked against the problem statement (Top ' + meta.topN + ')'}</h2>
+    <p class="hint">${bn
+      ? 'Marking formula: Requirement coverage ' + meta.reqWeight + '% (' + meta.reqMax + '/' + meta.totalMarks +
+        ' marks, ' + sourceLabel + ') + Project quality 10 test ' + (100 - meta.reqWeight) + '% (' +
+        meta.qualityMax + '/' + meta.totalMarks + ' marks). Covered = full marks, Partial = half, Missing = 0.'
+      : 'Marking formula: Requirement coverage ' + meta.reqWeight + '% (' + meta.reqMax + '/' + meta.totalMarks +
+        ' marks, ' + sourceLabel + ') + Project quality 10 tests ' + (100 - meta.reqWeight) + '% (' +
+        meta.qualityMax + '/' + meta.totalMarks + ' marks). Covered = full marks, Partial = half, Missing = 0.'}</p>
+    <details><summary><b>${bn ? 'Requirement / marking criteria list' : 'Requirement / marking criteria list'} (${meta.items.length})</b></summary>
+      <ol class="tight">${meta.items.map(x => '<li>' + esc(x.text) +
+        (x.marks != null ? ' <span class="tag">' + x.marks + ' marks</span>' : '') + '</li>').join('')}</ol></details>
+    <div class="table-scroll"><table><thead><tr><th>#</th><th>Team</th><th>Project</th>
+      <th>${bn ? 'Requirement marks' : 'Requirement marks'}</th>
+      <th>${bn ? 'Quality marks' : 'Quality marks'}</th>
+      <th>${bn ? 'Total' : 'Total'} (/${meta.totalMarks})</th><th></th></tr></thead>
+    <tbody>${results.map((r, i) => `<tr class="${i < meta.topN && r.scored ? 'winner' : ''}">
+      <td>${i < meta.topN && r.scored ? '<span class="medal">' + (medals[i] || '🏅') + '</span>' : i + 1}</td>
+      <td><b>${esc(r.team)}</b></td>
+      <td>${r.project ? '<a href="' + esc(r.project.url) + '" target="_blank" rel="noopener">' + esc(r.project.name) + '</a>'
+                       : '<span class="fail">' + esc(r.error || '') + '</span>'}</td>
+      <td>${r.scored ? r.scored.reqEarned + ' / ' + r.scored.reqMax : '—'}</td>
+      <td>${r.scored ? r.scored.qualityEarned + ' / ' + r.scored.qualityMax : '—'}</td>
+      <td><b>${r.scored ? r.scored.total : '—'}</b></td>
+      <td>${i < meta.topN && r.scored ? '<span class="tag">🏆 Winner</span>' : ''}</td></tr>`).join('')}
+    </tbody></table></div>
+    ${gaps.length ? '<h3>' + (bn ? '📈 Ke keno agay ache?' : '📈 Who is ahead, and why?') +
+      '</h3><ul class="tight">' + gaps.join('') + '</ul>' : ''}
+    ${valid.map((r, i) => `<details ${i === 0 ? 'open' : ''}>
+      <summary><b>#${i + 1} ${esc(r.team)}</b> — ${r.scored.total}/${meta.totalMarks}
+        (${bn ? 'requirement' : 'requirements'} ${r.scored.reqEarned}/${r.scored.reqMax} +
+         quality ${r.scored.qualityEarned}/${r.scored.qualityMax})</summary>
+      <div class="progress-wrap"><span>${bn ? 'Requirement coverage' : 'Requirement coverage'}</span>
+        <div class="bar"><div style="width:${r.scored.reqMax ? r.scored.reqEarned / r.scored.reqMax * 100 : 0}%"></div></div>
+        <strong>${r.scored.reqEarned}/${r.scored.reqMax}</strong></div>
+      <div class="progress-wrap"><span>${bn ? 'Project quality (10 test)' : 'Project quality (10 tests)'}</span>
+        <div class="bar"><div style="width:${r.total}%"></div></div>
+        <strong>${r.total}/100</strong></div>
+      <h4>${bn ? '📋 Requirement-by-requirement marking' : '📋 Requirement-by-requirement marking'}</h4>
+      <div class="table-scroll"><table><thead><tr><th>#</th><th>Requirement</th><th>Status</th>
+        <th>${bn ? 'Marks' : 'Marks'}</th><th>Evidence</th></tr></thead>
+      <tbody>${r.scored.verdicts.map((v, vi) => `<tr><td>${vi + 1}</td><td>${esc(v.text)}</td>
+        <td>${hkStatusBadge(v.status, bn)}</td><td><b>${v.earned}</b> / ${v.max}</td>
+        <td><small>${esc(v.evidence)}</small></td></tr>`).join('')}</tbody></table></div>
+      <h4>${bn ? '📉 Keno mark kom pelo (deductions)' : '📉 Why marks were deducted'}</h4>
+      <ul class="tight">${r.insights.deductions.map(d => '<li>' + esc(d) + '</li>').join('')}</ul>
+      <h4>${bn ? '⚠️ Vul / gap' : '⚠️ Mistakes / gaps'}</h4>
+      <ul class="tight">${(r.insights.mistakes.length ? r.insights.mistakes : [bn ? 'Boro kono vul pawa jay nai.' : 'No major mistakes found.'])
+        .map(d => '<li>' + esc(d) + '</li>').join('')}</ul>
+      <h4>${bn ? '💪 Strengths' : '💪 Strengths'}</h4>
+      <ul class="tight">${(r.insights.strengths.length ? r.insights.strengths : ['—'])
+        .map(d => '<li>' + esc(d) + '</li>').join('')}</ul>
+      <h4>${bn ? '🛠️ Improvement suggestion' : '🛠️ Improvement suggestions'}</h4>
+      <ul class="tight">${(r.insights.suggestions.length ? r.insights.suggestions : ['—'])
+        .map(d => '<li>' + esc(d) + '</li>').join('')}</ul>
+      <details><summary>${bn ? '10 test breakdown' : '10-test breakdown'} (${r.total}/100)</summary>
+        <div class="checks">${r.tests.map(x => `<div class="check"><b>${esc(x.name)}: ${x.score}/10</b>
+          <small>${esc(x.note)}</small><div class="bar"><div style="width:${x.score * 10}%"></div></div></div>`).join('')}</div>
+      </details>
+    </details>`).join('')}
+    <p class="hint">${bn
+      ? 'Note: requirement check repo evidence (file structure, README, key file) theke kora hoy — ' +
+        (AI_CONFIGURED ? 'AI judge evidence pore verdict diyeche.' :
+          'AI key nai bole heuristic keyword/evidence matching, tai kichu khetre partial/missing vul hote pare. .env e AI_API_KEY dile AI judge hobe.') +
+        ' Final decision organizer er.'
+      : 'Note: requirements are checked from repo evidence (file structure, README, key files) — ' +
+        (AI_CONFIGURED ? 'the AI judge read the evidence and gave the verdicts.' :
+          'without an AI key this is heuristic keyword/evidence matching, so some partial/missing verdicts can be wrong. Set AI_API_KEY in .env for AI judging.') +
+        ' The final decision stays with the organizer.'}</p>
+  </div>`;
+}
+
 $('judgeBtn').addEventListener('click', async () => {
   const teams = [...document.querySelectorAll('.team-row')].map(row => ({
     name: row.querySelector('.team-name').value.trim(),
     url: row.querySelector('.team-url').value.trim(),
   })).filter(x => x.url);
   const status = $('hkStatus');
-  if (teams.length < 2) { status.textContent = LANG === 'bn' ? 'Kom pokkhe 2ta team er repo URL dao.' : 'Add at least 2 team repository URLs.'; return; }
+  const bn = LANG === 'bn';
+  if (teams.length < 2) { status.textContent = bn ? 'Kom pokkhe 2ta team er repo URL dao.' : 'Add at least 2 team repository URLs.'; return; }
   const topN = Math.max(1, parseInt($('topN').value, 10) || 1);
-  $('judgeBtn').disabled = true;
+  const mode = document.querySelector('input[name=hkMode]:checked').value;
+  const statement = $('hkStatement').value.trim();
+  const criteriaText = $('hkCriteria').value.trim();
+  const totalMarks = Math.max(1, parseInt($('hkTotalMarks').value, 10) || 100);
+  const reqWeight = Math.max(0, Math.min(100, parseInt($('hkReqWeight').value, 10) || 0));
+  let items = [], itemSource = null;
+  if (mode === 'statement') {
+    if (statement.length < 40 && !criteriaText) {
+      status.textContent = bn
+        ? 'Problem statement mode e age statement paste/PDF upload koro, ba marking criteria dao. Na hole "Problem statement chara (general)" mode select koro.'
+        : 'In problem-statement mode, paste/upload the statement or give marking criteria first — or switch to the general mode.';
+      return;
+    }
+    $('judgeBtn').disabled = true;
+    busy(status, bn ? 'Problem statement theke requirement ber kora hocche…' : 'Extracting requirements from the problem statement…');
+    const extracted = hkExtractItems(statement, criteriaText);
+    items = extracted.items; itemSource = extracted.source;
+    if (itemSource === 'heuristic' && AI_CONFIGURED) {
+      const aiItems = await hkExtractItemsAI(statement);
+      if (aiItems) { items = aiItems.items; itemSource = 'ai'; }
+    }
+    if (!items.length) {
+      status.textContent = bn ? 'Statement theke requirement ber kora gelo na. Aro details shoho statement dao ba marking criteria likhe dao.'
+                              : 'No requirements could be extracted. Give a more detailed statement or write marking criteria.';
+      $('judgeBtn').disabled = false;
+      return;
+    }
+  } else {
+    $('judgeBtn').disabled = true;
+  }
   const results = [];
   for (const team of teams) {
-    busy(status, (LANG === 'bn' ? 'Judge hocche: ' : 'Judging: ') + (team.name || team.url));
+    busy(status, (bn ? 'Judge hocche: ' : 'Judging: ') + (team.name || team.url));
     try {
       const p = await fetchGithubProject(team.url);
       const tests = evidenceTests(p);
       let { innovation, impact } = heuristicInnovationImpact(p);
-      let judgeMode = LANG === 'bn' ? 'heuristic (AI key nai)' : 'heuristic (no AI key)';
-      if (AI_CONFIGURED) {
+      let judgeMode = bn ? 'heuristic (AI key nai)' : 'heuristic (no AI key)';
+      let aiVerdicts = null, aiInsights = null;
+      if (mode === 'statement') {
+        p.keyFiles = await hkFetchKeyFiles(p, items);
+        if (AI_CONFIGURED) {
+          const ai = await hkJudgeTeamAI(p, items, bn);
+          if (ai) {
+            innovation = Math.max(0, Math.min(10, Number(ai.innovation) || innovation));
+            impact = Math.max(0, Math.min(10, Number(ai.impact) || impact));
+            judgeMode = 'AI judge — ' + (ai.reason || '');
+            aiVerdicts = ai.verdicts;
+            aiInsights = { mistakes: ai.mistakes || [], strengths: ai.strengths || [],
+                           suggestions: ai.suggestions || [] };
+          }
+        }
+      } else if (AI_CONFIGURED) {
         const reply = await askAI('You are a hackathon judge. Reply ONLY with JSON: {"innovation":0-10,"impact":0-10,"reason":"one sentence"}',
           'Project: ' + p.name + '\nDescription: ' + p.description + '\nTopics: ' + p.topics.join(', ') +
           '\nFiles (' + p.files.length + '): ' + p.files.slice(0, 60).join(', ') +
@@ -464,17 +944,47 @@ $('judgeBtn').addEventListener('click', async () => {
       tests.push({ name:'Innovation', score: innovation, note: judgeMode });
       tests.push({ name:'Impact', score: impact, note: judgeMode });
       const total = Math.round(tests.reduce((s, x) => s + x.score, 0));
-      results.push({ team: team.name || p.name, project: p, tests, total });
+      const result = { team: team.name || p.name, project: p, tests, total };
+      if (mode === 'statement') {
+        let verdicts = hkCheckRequirements(p, items, bn);
+        if (aiVerdicts) {
+          verdicts = verdicts.map((v, i) => {
+            const ai = aiVerdicts.find(x => Number(x.i) === i);
+            if (!ai || !['covered', 'partial', 'missing'].includes(ai.status)) return v;
+            return { ...v, status: ai.status,
+                     value: ai.status === 'covered' ? 1 : ai.status === 'partial' ? 0.5 : 0,
+                     evidence: (bn ? 'AI judge: ' : 'AI judge: ') + (ai.evidence || v.evidence) };
+          });
+        }
+        result.scored = hkComputeMarks(verdicts, total, totalMarks, reqWeight);
+        result.insights = hkTeamInsights(result.scored, tests, bn);
+        if (aiInsights) {
+          result.insights.mistakes = [...new Set([...aiInsights.mistakes, ...result.insights.mistakes])].slice(0, 10);
+          result.insights.strengths = [...new Set([...aiInsights.strengths, ...result.insights.strengths])].slice(0, 10);
+          result.insights.suggestions = [...new Set([...aiInsights.suggestions, ...result.insights.suggestions])].slice(0, 10);
+        }
+      }
+      results.push(result);
     } catch (e) {
-      results.push({ team: team.name || team.url, error: e.message, tests: [], total: -1 });
+      results.push({ team: team.name || team.url, error: e.message, tests: [], total: -1, scored: null });
     }
   }
-  results.sort((a, b) => b.total - a.total);
   status.textContent = '';
   $('judgeBtn').disabled = false;
+  if (mode === 'statement') {
+    results.sort((a, b) => (b.scored ? b.scored.total : -1) - (a.scored ? a.scored.total : -1));
+    const first = results.find(r => r.scored);
+    hkRenderStatementResults(results, {
+      topN, items, source: itemSource, totalMarks, reqWeight,
+      reqMax: first ? first.scored.reqMax : hkRound1(totalMarks * reqWeight / 100),
+      qualityMax: first ? first.scored.qualityMax : hkRound1(totalMarks * (100 - reqWeight) / 100),
+    });
+    return;
+  }
+  results.sort((a, b) => b.total - a.total);
   const medals = ['🥇', '🥈', '🥉'];
-  $('hkResults').innerHTML = `<div class="card"><h2>🏆 ${LANG === 'bn' ? 'Result — Top ' + topN : 'Results — Top ' + topN}</h2>
-    <table><thead><tr><th>#</th><th>Team</th><th>Project</th><th>${LANG === 'bn' ? 'Score (/100)' : 'Score (/100)'}</th><th></th></tr></thead>
+  $('hkResults').innerHTML = `<div class="card"><h2>🏆 ${bn ? 'Result — Top ' + topN : 'Results — Top ' + topN}</h2>
+    <table><thead><tr><th>#</th><th>Team</th><th>Project</th><th>${bn ? 'Score (/100)' : 'Score (/100)'}</th><th></th></tr></thead>
     <tbody>${results.map((r, i) => `<tr class="${i < topN && r.total >= 0 ? 'winner' : ''}">
       <td>${i < topN && r.total >= 0 ? '<span class="medal">' + (medals[i] || '🏅') + '</span>' : i + 1}</td>
       <td><b>${esc(r.team)}</b></td>
@@ -485,7 +995,7 @@ $('judgeBtn').addEventListener('click', async () => {
     ${results.filter(r => r.tests.length).map(r => `<details><summary><b>${esc(r.team)}</b> — 10 test breakdown (${r.total}/100)</summary>
       <div class="checks">${r.tests.map(x => `<div class="check"><b>${esc(x.name)}: ${x.score}/10</b><small>${esc(x.note)}</small>
         <div class="bar"><div style="width:${x.score * 10}%"></div></div></div>`).join('')}</div></details>`).join('')}
-    <p class="hint">${LANG === 'bn'
+    <p class="hint">${bn
       ? '8ta test repo evidence theke deterministic; Innovation + Impact ' + (AI_CONFIGURED ? 'AI judge diyeche.' : 'heuristic — .env e AI_API_KEY dile AI judge hobe.')
       : '8 tests are deterministic from repo evidence; Innovation + Impact are ' + (AI_CONFIGURED ? 'AI-judged.' : 'heuristic — set AI_API_KEY in .env for AI judging.')}</p>
   </div>`;

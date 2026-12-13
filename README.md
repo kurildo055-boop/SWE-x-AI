@@ -3,7 +3,7 @@
 **One app, four systems for software engineers and AI learners:**
 
 1. 🎨 **Portfolio Builder** — generate a complete portfolio website (HTML/CSS/JS), preview it live, download the ZIP, and edit it by instruction.
-2. 🏆 **Hackathon Judge** — score every team's repository with **10 tests** and rank the winners (you choose top N).
+2. 🏆 **Hackathon Judge** — score every team's repository with **10 tests**, or mark every project **requirement-by-requirement against your problem statement** (why marks were lost, mistakes/gaps, who is ahead and why), and rank the winners (you choose top N).
 3. 🔍 **Repo Analysis** — understand any repository: purpose, how it was built, architecture, how parts connect, Production Readiness Score, and a local-run guide. Supports **frontend + backend** repos together, ZIP uploads, and a **Bangla ⇄ English** toggle.
 4. 🎓 **AI Engineer Academy** — master all **8 AI engineering paths** A-to-Z in Bangla or English, with progress tracking, plus a **Problem Statement Builder** that turns a hackathon PDF into a requirement checklist, marking-criteria plan, and starter code.
 
@@ -35,7 +35,16 @@
 ### 2. 🏆 Hackathon Judge
 - Add unlimited teams (name + GitHub repo URL) — built for events with 100+ teams
 - Organizer chooses how many winners (**top N**)
-- **10 tests per project**, each scored 0–10 (total /100):
+- **Two judging modes** — pick whichever fits your event:
+
+  **📋 With problem statement** — paste the problem statement teams built on, or upload its **PDF** (client-side text extraction, paste fallback). Optionally add your own **marking criteria** (one per line, e.g. `User authentication: 20`), set the **total marks**, and choose the **requirement-coverage weight** (default 60% requirement coverage + 40% project quality — the formula is shown in the results). Then:
+  - Requirements are extracted from the statement (AI when a key is configured, clearly-labeled heuristic otherwise; organizer criteria are used as-is when provided)
+  - Every project is checked **requirement-by-requirement** against repo evidence (file structure, README, key files): **✓ Covered** (full marks), **◐ Partial** (half), **✗ Missing** (0), each with an evidence note
+  - Per-team detail: marks breakdown, requirement checklist table, **why marks were deducted**, **mistakes/gaps**, strengths, and improvement suggestions (Bangla/English)
+  - Ranking shows requirement marks + quality marks + total, winners (top N) highlighted, plus a **"who is ahead and why"** explanation for every adjacent pair in the ranking
+
+  **⚖️ Without problem statement (general)** — the original general judging below, unchanged.
+- **10 tests per project** (the quality score in both modes), each scored 0–10 (total /100):
   1. README & Documentation
   2. Tests
   3. CI/CD
@@ -158,10 +167,12 @@ cp .env.example .env
 3. Type a change request (Bangla or English) and click **Apply change**.
 
 ### Hackathon Judge
-1. Add each team with its repository URL (**Add team** as needed).
-2. Set **Winners (top N)** and click **Run 10 tests & rank**.
-3. Winners are highlighted with medals; expand any team for its 10-test breakdown.
-   - Tip: set `GITHUB_TOKEN` in `.env` for big events to avoid GitHub rate limits.
+1. Choose the mode: **📋 Judge with problem statement** or **⚖️ Without problem statement (general)**.
+2. *With statement:* upload the problem-statement **PDF** or paste it; optionally add marking criteria, total marks, and the requirement-coverage weight.
+3. Add each team with its repository URL (**Add team** as needed).
+4. Set **Winners (top N)** and click **Run 10 tests & rank**.
+5. Winners are highlighted with medals. In statement mode, expand any team for its requirement-by-requirement marking, deductions, mistakes/gaps, and suggestions — and read **"who is ahead and why"** under the ranking. In general mode, expand any team for its 10-test breakdown.
+   - Tip: set `GITHUB_TOKEN` in `.env` for big events to avoid GitHub rate limits, and `AI_API_KEY` for AI requirement extraction/judging instead of heuristics.
 
 ### Repo Analysis
 1. Choose **Single repo**, **Fullstack (frontend + backend)**, or **ZIP**.
